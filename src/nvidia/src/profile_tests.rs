@@ -255,10 +255,22 @@ fn gb20x_admission_needs_fmc_names_and_layout() {
     };
     let fmc = &p620.layout.fmc;
     let no_layout = FmcLayout { bytes: 0, ..*fmc };
+    let wrong_size = FmcLayout { bytes: 320, ..*fmc };
+    let wrong_boot_off = FmcLayout {
+        boot_gsp_rm_params: 72,
+        ..*fmc
+    };
+    let wrong_rm_off = FmcLayout {
+        gsp_rm_params: 136,
+        ..*fmc
+    };
     assert!(names(fw.gsp_fmc_gb20x, fw.gsp_bootloader_gb20x).admits(F::Gb20x, fmc));
     assert!(!names(b"", fw.gsp_bootloader_gb20x).admits(F::Gb20x, fmc));
     assert!(!names(fw.gsp_fmc_gb20x, b"").admits(F::Gb20x, fmc));
     assert!(!fw.admits(F::Gb20x, &no_layout));
+    assert!(!fw.admits(F::Gb20x, &wrong_size));
+    assert!(!fw.admits(F::Gb20x, &wrong_boot_off));
+    assert!(!fw.admits(F::Gb20x, &wrong_rm_off));
     assert!(fw.admits(F::Ad10x, &no_layout));
     let p615 = of("615.71.09");
     assert!(!p615.boots(F::Gb20x));

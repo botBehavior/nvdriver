@@ -195,6 +195,10 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
 
 /// `sizeof(GSP_FMC_BOOT_PARAMS)` on R620 / GMCAPI (`gspifpub.h`).
 pub const FMC_ARGS_GMC_BYTES: usize = 256;
+/// `offsetof(GSP_FMC_BOOT_PARAMS, bootGspRmParams)` on R620 / GMCAPI (`gspifpub.h`).
+pub const FMC_ARGS_GMC_BOOT_PARAMS_OFF: u32 = 64;
+/// `offsetof(GSP_FMC_BOOT_PARAMS, gspRmParams)` on R620 / GMCAPI (`gspifpub.h`).
+pub const FMC_ARGS_GMC_RM_PARAMS_OFF: u32 = 128;
 
 /// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout). `gspRmMemParams` / `gspTdispParams` stay 0
 /// on GB20x (WAR_5107790 and TDISP are not set for that family).
@@ -204,7 +208,13 @@ pub fn write_fmc_args_gmc(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> 
     zero(out);
     wr32(out, 0, MAGIC_FMC)?;
     wr32(out, 4, FMC_ARGS_GMC_BYTES as u32)?;
-    write_fmc_boot_and_rm_params(out, 64, 128, wpr_meta_dma, libos_dma)
+    write_fmc_boot_and_rm_params(
+        out,
+        FMC_ARGS_GMC_BOOT_PARAMS_OFF as usize,
+        FMC_ARGS_GMC_RM_PARAMS_OFF as usize,
+        wpr_meta_dma,
+        libos_dma,
+    )
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.

@@ -91,20 +91,24 @@ pub struct Firmware {
 
 impl Firmware {
     /// Whether a GMCAPI profile with this firmware and FMC layout may boot `family` (AD10x always; GB20x needs
-    /// non-empty FMC/bootloader names and a usable `fmc` (`bytes != 0`), so a 615 profile cannot receive a 620 FMC
-    /// layout).
+    /// non-empty FMC/bootloader names and an `fmc` layout matching `write_fmc_args_gmc`).
     pub fn admits(
         &self,
         family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
         fmc: &FmcLayout,
     ) -> bool {
+        use crate::gpu::fsp::{
+            FMC_ARGS_GMC_BOOT_PARAMS_OFF, FMC_ARGS_GMC_BYTES, FMC_ARGS_GMC_RM_PARAMS_OFF,
+        };
         use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
         match family {
             F::Ad10x => true,
             F::Gb20x => {
                 !self.gsp_fmc_gb20x.is_empty()
                     && !self.gsp_bootloader_gb20x.is_empty()
-                    && fmc.bytes != 0
+                    && fmc.bytes as usize == FMC_ARGS_GMC_BYTES
+                    && fmc.boot_gsp_rm_params == FMC_ARGS_GMC_BOOT_PARAMS_OFF
+                    && fmc.gsp_rm_params == FMC_ARGS_GMC_RM_PARAMS_OFF
             }
             _ => false,
         }
