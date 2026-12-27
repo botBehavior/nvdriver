@@ -1029,6 +1029,8 @@ static struct sg_table *nv_rs_vidmem_map_dma_buf(
 	if (!nv_gem->kms_mem || !nv_gem->kms_mem->bar1_phys ||
 	    nv_gem->kms_mem->bar1_revoked)
 		return ERR_PTR(-ENODEV);
+	if (obj->size > UINT_MAX)
+		return ERR_PTR(-EINVAL);
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt)
@@ -1094,6 +1096,28 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj,
 		return drm_gem_dmabuf_export(obj->dev, &exp_info);
 	}
 	return drm_gem_prime_export(obj, flags);
+}
+
+static struct nv_rs_kms_memory *nv_rs_gem_scanout_mem(
+	struct nv_rs_gem_object *nv_gem, struct nv_rs_drm_device *nv_dev)
+{
+	struct drm_gem_object *src_obj;
+	struct nv_rs_gem_object *src_gem;
+
+	if (!nv_gem)
+		return NULL;
+	if (nv_gem->kms_mem)
+		return nv_gem->kms_mem;
+	if (nv_gem->kind != NV_RS_GEM_DMABUF ||
+	    !nv_gem->base.import_attach ||
+	    !nv_gem->base.import_attach->dmabuf ||
+	    nv_gem->base.import_attach->dmabuf->ops != &nv_rs_vidmem_dmabuf_ops)
+		return NULL;
+	src_obj = nv_gem->base.import_attach->dmabuf->priv;
+	src_gem = src_obj ? to_nv_gem(src_obj) : NULL;
+	if (!src_gem || src_gem->nv_dev != nv_dev)
+		return NULL;
+	return src_gem->kms_mem;
 }
 
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
@@ -3250,13 +3274,15 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	nv_fb->has_unscannable_import = has_unscannable_import;
-	if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS &&
-	    nv_fb->nv_gem->kms_mem) {
+	if (nv_fb->nv_gem) {
 		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+		struct nv_rs_kms_memory *scanout_mem =
+			nv_rs_gem_scanout_mem(nv_fb->nv_gem, nv_dev);
 
-		if (nv_dev && nv_dev->kms_dev && nv_kms.prepare_scanout) {
+		if (scanout_mem && nv_dev && nv_dev->kms_dev &&
+		    nv_kms.prepare_scanout) {
 			ret = nv_kms.prepare_scanout(nv_dev->kms_dev,
-						     nv_fb->nv_gem->kms_mem);
+						     scanout_mem);
 			if (ret) {
 				kfree(nv_fb);
 				goto err_put_objs;
@@ -3651,6 +3677,7 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 {
 	struct nv_rs_drm_fb *afb;
 	struct nv_rs_gem_object *agem;
+	struct nv_rs_kms_memory *mem;
 
 	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
 		return false;
@@ -3658,17 +3685,18 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 	agem = afb->nv_gem;
 	if (!agem)
 		return false;
+	mem = nv_rs_gem_scanout_mem(agem, nv_dev);
 	if (nv_dev->caps.window_channel_class >= 0xc97eU) {
-		if (agem->kind == NV_RS_GEM_DMABUF &&
+		if (!mem && agem->kind == NV_RS_GEM_DMABUF &&
 		    agem->import_sgt &&
 		    agem->import_sgt->nents == 1 &&
 		    agem->import_sgt->sgl)
 			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
-		return agem->kms_mem != NULL &&
-		       agem->kms_mem->is_vidmem != 0 &&
-		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+		return mem != NULL &&
+		       mem->is_vidmem != 0 &&
+		       (mem->vram_offset + ps->fb->offsets[0]) != 0;
 	}
-	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
+	return mem != NULL && mem->rm_ctxdma_handle != 0;
 }
 
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
@@ -3941,34 +3969,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-				    nv_fb->nv_gem->base.import_attach &&
-				    nv_fb->nv_gem->base.import_attach->dmabuf &&
-				    nv_fb->nv_gem->base.import_attach->dmabuf->ops ==
-					    &nv_rs_vidmem_dmabuf_ops) {
-					struct drm_gem_object *src_obj =
-						nv_fb->nv_gem->base.import_attach->dmabuf->priv;
-					struct nv_rs_gem_object *src_gem =
-						src_obj ? to_nv_gem(src_obj) : NULL;
+				struct nv_rs_kms_memory *scanout_mem =
+					nv_rs_gem_scanout_mem(nv_fb->nv_gem, nv_dev);
 
-					if (src_gem && src_gem->nv_dev == nv_dev &&
-					    src_gem->kms_mem) {
-						commit.primary_mem = src_gem->kms_mem;
-					} else if (nv_fb->nv_gem->import_sgt &&
-						   nv_fb->nv_gem->import_sgt->nents == 1 &&
-						   nv_fb->nv_gem->import_sgt->sgl) {
-						commit.primary_dma_addr =
-							sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-					}
-				} else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-					   nv_fb->nv_gem->import_sgt &&
-					   nv_fb->nv_gem->import_sgt->nents == 1 &&
-					   nv_fb->nv_gem->import_sgt->sgl) {
-					commit.primary_dma_addr =
-						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-				} else if (nv_fb->nv_gem->kms_mem) {
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-					if (!nv_fb->nv_gem->kms_mem->is_vidmem &&
+				if (scanout_mem) {
+					commit.primary_mem = scanout_mem;
+					if (!scanout_mem->is_vidmem &&
 					    nv_fb->nv_gem->fbdev_sgt &&
 					    nv_fb->nv_gem->fbdev_sgt->sgl) {
 						if (nv_dev->pdev)
@@ -3979,6 +3985,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						commit.primary_dma_addr =
 							sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
 					}
+				} else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+					   nv_fb->nv_gem->import_sgt &&
+					   nv_fb->nv_gem->import_sgt->nents == 1 &&
+					   nv_fb->nv_gem->import_sgt->sgl) {
+					commit.primary_dma_addr =
+						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
 				}
 			}
 		}
