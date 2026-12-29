@@ -1,4 +1,4 @@
-# Field report: 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB) in rootless VFIO on Linux `7.3.8`, GSP-RM `620.85.02` — Stage 2 graphics, cross-GPU DMA-BUF, dual-GPU CUDA P2P `llama.cpp`, and 10× endurance
+# Field report: 2× GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB) in VFIO on Linux `7.3.8`, GSP-RM `620.85.02` — Stage 2 graphics, cross-GPU DMA-BUF, dual-GPU CUDA P2P `llama.cpp`, and 10× companion endurance
 
 Status: **observed on physical silicon, 2026-12-29**, bare `v0.5.0` (`be3dcf1c`), GSP-RM `620.85.02` (no PRs stacked).
 
@@ -12,7 +12,7 @@ Redacted: hostnames, user names, local paths, GPU UUIDs, and serial numbers. No 
 |---|---|
 | GPUs | 2× GeForce RTX 5070 Ti (`GB203`, `10de:2c05`, `PMC_BOOT_0 0x1b3000a1`, 16 GiB GDDR7, `FB length 0x3faf00000`) — Card 0 subsys `1043:89f6`, Card 1 subsys `1462:5310` `[O]` |
 | BAR1 | Full 16 GiB ReBAR (`BAR1 window: VRAM 1:1 ... 0x3ffe00000`) on both cards `[O]` |
-| Host | AMD X570 (`16` threads, `125 GiB` RAM), Arch/CachyOS Linux `7.3.8-1-cachyos` (`LLVM=1`, IBT enforced); separate display GPU on host; both `GB203` IOMMU groups (VGA + HDA) bound to `vfio-pci` at boot `[O]` |
+| Host | AMD X570 (`16` threads, `125 GiB` RAM), Arch/CachyOS Linux `7.3.8-1-cachyos` (`LLVM=1`, IBT enforced); separate display GPU on host; both `GB203` IOMMU groups (VGA + HDA) bound to `vfio-pci` at boot with `kvm`-group `/dev/vfio/{30,31}` permissions (QEMU invoked unprivileged via a local wrapper; upstream reproduction commands below use `sudo` as required by `tools/vm/run_vfio_guest.py`) `[O]` |
 | Userspace & Firmware | Stock NVIDIA `620.85.02` userspace + `/lib/firmware/nvidia/620.85.02/gsp_{ga10x,tu10x}.bin` and `/lib/firmware/nvidia/gb202/gsp/{fmc,bootloader}-620.85.02.bin` `[O]` |
 | Guest harness | Disposable QEMU/KVM Q35 (`tools/vm/run_vfio_guest.py --rombar-off`), dual-GPU runs behind QEMU `x3130` PCIe switch; guest RAM `4 GiB` (`4096 MiB`) for Stage 1/2 graphics & 10× endurance, `8 GiB` (`8192 MiB`) for Stock Dual A/B, and `16 GiB` (`16384 MiB`) for paired dual-GPU `llama.cpp` runs `[O]` |
 | Build gate | `make LLVM=1 modules`, `tools/check_kernel_module.py` (`passed: true`, `largest_stack: 1024`, IBT enforced, `0` memcpy/memset), `tools/check_modeset_symbol_conformance.py` (`passed: true`) `[O]` |
@@ -20,30 +20,83 @@ Redacted: hostnames, user names, local paths, GPU UUIDs, and serial numbers. No 
 ## Reproduction
 
 ```sh
-# 1. Build bare v0.5.0 (be3dcf1c) modules
+# 1. Build bare v0.5.0 (be3dcf1c) modules and modeset bridge
 make LLVM=1 modules
 python3 tools/check_kernel_module.py
+make LLVM=1 NV_RS_MODESET_RELEASE=620.85.02 modeset-bridge
 python3 tools/check_modeset_symbol_conformance.py
 
 # 2. Single-GPU Stage 2 VFIO run (4 GiB guest RAM)
-python3 tools/vm/run_vfio_guest.py --driver rust --bdf <gpu0_bdf> --rombar-off \
+sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
+  --driver rust --bdf <gpu0_bdf> --rombar-off \
   --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1' \
-  --cmd '<stage2_single_cmd>'
+  --cmd 'sh -c "
+    rm -f /dev/nvidiactl /dev/nvidia0
+    mknod -m 0666 /dev/nvidiactl c 195 255
+    mknod -m 0666 /dev/nvidia0 c 195 0
+    insmod /repo/kernel-open/nvidia_rs_modeset.ko
+    insmod /repo/kernel-open/nvidia_rs_drm.ko modeset=1 fbdev=0 compat_drm_name=1
+    ln -sf /dev/nvidia-rs-modeset /dev/nvidia-modeset
+    nvidia-smi -L
+    vulkan_smoke /dev/dri/card0
+    fbo_dmabuf_repro /dev/dri/card0
+    python3 /repo/tools/vm/ga10x_cuda_smoke.py
+    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset
+  "'
 
-# 3. Dual-GPU Stage 2 + P2P VFIO run (4 GiB for graphics/P2P; 16 GiB for llama.cpp)
-python3 tools/vm/run_vfio_guest.py --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+# 3. Dual-GPU Stage 2 + cross-GPU DMA-BUF + P2P VFIO run (4 GiB guest RAM)
+sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
+  --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
   --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1 force_p2p=0x11 dyn_bar1_p2p=1' \
-  --cmd '<stage2_dual_cmd>'
+  --cmd 'sh -c "
+    rm -f /dev/nvidiactl /dev/nvidia0 /dev/nvidia1
+    mknod -m 0666 /dev/nvidiactl c 195 255
+    mknod -m 0666 /dev/nvidia0 c 195 0
+    mknod -m 0666 /dev/nvidia1 c 195 1
+    insmod /repo/kernel-open/nvidia_rs_modeset.ko
+    insmod /repo/kernel-open/nvidia_rs_drm.ko modeset=1 fbdev=0 compat_drm_name=1
+    ln -sf /dev/nvidia-rs-modeset /dev/nvidia-modeset
+    vulkan_smoke /dev/dri/card0 && vulkan_smoke /dev/dri/card1
+    fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
+    fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
+    cuda-multigpu-parity && cuda-vmm-p2p-parity
+    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset
+  "'
 
-# Inside guest (Stage 2 companion load after major-195 /dev/nvidia* node bind):
-insmod /repo/kernel-open/nvidia_rs_modeset.ko
-insmod /repo/kernel-open/nvidia_rs_drm.ko modeset=1 fbdev=0 compat_drm_name=1
-
-# Paired Stock 620.85.02 dual-GPU VFIO control:
-python3 tools/vm/run_vfio_guest.py --driver stock --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+# 4. Paired Stock 620.85.02 dual-GPU graphics control (8 GiB guest RAM)
+sudo env NV_RS_VM_RAM_MB=8192 python3 tools/vm/run_vfio_guest.py \
+  --driver stock --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
   --modparams 'NVreg_RegistryDwords="RmOverrideInternalTimeoutsMs=30000;RmDefaultTimeout=30000"' \
-  --cmd '<stock_dual_cmd>'
+  --cmd 'sh -c "
+    # --driver stock loads nvidia.ko + nvidia-uvm.ko; load stock modeset/drm for /dev/dri/card*
+    KDIR=\"/usr/lib/modules/\$(uname -r)/extramodules\"
+    (insmod \"\$KDIR/nvidia-modeset.ko\" 2>/dev/null || (zstd -dc \"\$KDIR/nvidia-modeset.ko.zst\" > /tmp/nvidia-modeset.ko && insmod /tmp/nvidia-modeset.ko))
+    (insmod \"\$KDIR/nvidia-drm.ko\" modeset=1 fbdev=0 2>/dev/null || (zstd -dc \"\$KDIR/nvidia-drm.ko.zst\" > /tmp/nvidia-drm.ko && insmod /tmp/nvidia-drm.ko modeset=1 fbdev=0))
+    mknod -m 0666 /dev/nvidia-modeset c 195 254 2>/dev/null || true
+    vulkan_smoke /dev/dri/card0 && vulkan_smoke /dev/dri/card1
+    fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
+    fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
+    cuda-multigpu-parity
+    rmmod nvidia_drm && rmmod nvidia_modeset
+  "'
+
+# 5. Paired dual-GPU llama.cpp runs (16 GiB guest RAM; identical --cmd on rust and stock)
+sudo env NV_RS_VM_RAM_MB=16384 python3 tools/vm/run_vfio_guest.py \
+  --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+  --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1 force_p2p=0x11 dyn_bar1_p2p=1' \
+  --cmd 'sh -c "
+    llama-completion -m smollm2-135m-instruct-q4_k_m.gguf \
+      -p \"Explain in 3 concise bullets why GPUs accelerate matrix multiplication:\" \
+      --temp 0 --seed 42 -ngl 99 -ts 1,1 -n 64 -no-cnv --no-display-prompt -lm none | sha256sum
+    llama-completion -m qwen2.5-7b-instruct-q4_k_m.gguf \
+      -p \"Explain in 3 concise bullets why GPUs accelerate matrix multiplication:\" \
+      --temp 0 --seed 42 -ngl 99 -ts 1,1 -n 48 -no-cnv --no-display-prompt -lm none | sha256sum
+    llama-bench -m qwen2.5-7b-instruct-q4_k_m.gguf -ngl 99 -ts 1/1 -sm layer -lm none -r 3 -p 512 -n 128
+    cuda-multigpu-parity
+  "'
 ```
+
+(`vulkan_smoke` is compiled from `tools/vm/vulkan_smoke.c`; headless `Hyprland`, `ffmpeg` NVENC/NVDEC, `mpv` `--vo=gpu --gpu-context=waylandvk|wayland --hwdec=nvdec --frames=30`, and `Xwayland :99` + `glxinfo -B` ran inside the same Stage 2 guest sessions; `fbo_dmabuf_repro`, `cuda-multigpu-parity`, and `cuda-vmm-p2p-parity` are local GBM/EGL and CUDA P2P test binaries built against the host headers.)
 
 ## 1. Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, zero stock) vs Stage 1 vs Stock `620.85.02`
 
@@ -64,7 +117,7 @@ python3 tools/vm/run_vfio_guest.py --driver stock --bdf <gpu0_bdf> --bdf <gpu1_b
 ## 2. Paired `2× GB203` `llama.cpp` CUDA P2P Parity & Benchmark (`v0.5.0` vs Stock `620.85.02`)
 
 - **Engine:** `llama.cpp` CUDA build `218c576 (1)` (`-ngl 99`, `-ts 1/1`, `-sm layer`, `-lm none`, default F16 KV cache).
-  - `llama-completion`: greedy `--temp 0 --seed 42 -no-cnv -lm none` (cold run per model).
+  - `llama-completion`: greedy `--temp 0 --seed 42 -ngl 99 -ts 1,1 -no-cnv --no-display-prompt -lm none` with prompt `"Explain in 3 concise bullets why GPUs accelerate matrix multiplication:"` (`-n 64` for `smollm2-135m`, `-n 48` for `qwen2.5-7b`; cold run per model).
   - `llama-bench`: `-m qwen7b.gguf -ngl 99 -ts 1/1 -sm layer -lm none -r 3 -p 512 -n 128` (warm repeats). Note: `-sm row` failed identically on both `nvdriver` and stock `620.85.02` with `llama_model_load: error loading model: device CUDA0 does not support split buffers` `[O]`.
 - **Models & exact SHA-256:**
   - `smollm2-135m-instruct-q4_k_m.gguf` (`98.87 MiB`): `2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d`
