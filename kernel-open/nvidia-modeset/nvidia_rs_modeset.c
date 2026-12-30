@@ -494,6 +494,10 @@ MODULE_PARM_DESC(ca_rgb8, "Prefer an 8 bpc SDR link on CA7D external DP and HDMI
 static bool ca_sst;
 module_param(ca_sst, bool, 0444);
 MODULE_PARM_DESC(ca_sst, "CA7D firmware DisplayPort SST handover");
+static bool dp14_dsc_on_uhbr;
+module_param(dp14_dsc_on_uhbr, bool, 0444);
+MODULE_PARM_DESC(dp14_dsc_on_uhbr,
+		 "Allow DP 1.4a DSC manual mode on DP 2.1 UHBR GPUs when no UHBR sink is connected (default 0)");
 /* Backward compatibility for existing installations and boot profiles. */
 module_param_named(hp_x34_165, ca_rgb8, bool, 0444);
 module_param_named(hp_sst_trial, ca_sst, bool, 0444);
@@ -7043,6 +7047,27 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 			      NV5070_CMD_SET_SOR_FLUSH_MODE, params, sizeof(params)) == 0;
 }
 
+static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	if (!dev || !dev->dp_uhbr_capable)
+		return false;
+	if (!dp14_dsc_on_uhbr)
+		return true;
+	mutex_lock(&nv_rs_dp_sink_lock);
+	for (i = 0; i < 32U; i++) {
+		if (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
+		    dev->dp_sink[i].uhbr_known &&
+		    dev->dp_sink[i].uhbr_mask != 0U) {
+			mutex_unlock(&nv_rs_dp_sink_lock);
+			return true;
+		}
+	}
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	return false;
+}
+
 static bool kms_dp2x_uhbr_has_rate(u32 uhbr_mask, u32 lanes, u64 req_mbps)
 {
 	if (lanes != 1U && lanes != 2U && lanes != 4U)
@@ -8555,7 +8580,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		 * Without 128b/132b manual MTP programming, refuse latching manual mode
 		 * on DP 2.1 UHBR-capable GPUs so a DSC attempt on output A can never
 		 * disable RM-managed UHBR on output B. */
-		if (!dev->dp_manual_enabled && dev->dp_uhbr_capable) {
+		if (!dev->dp_manual_enabled && kms_dp_uhbr_blocks_manual_dsc(dev)) {
 			if (allow_rm_nominal_sst) {
 				legacy_fallback = true;
 				goto try_uncomp_sst;
@@ -10124,7 +10149,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				rc = 0;
 				break;
 			}
-			continue;
+			if (kms_dp_uhbr_blocks_manual_dsc(dev))
+				continue;
 		}
 
 		if (dev->caps.core_channel_class < 0xc57dU || !sor_caps_ok[sor] ||

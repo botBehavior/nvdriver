@@ -75,8 +75,10 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define __ffs(x) ((u32)__builtin_ctz(x))
 static struct mutex nv_rs_kms_lock;
 static struct mutex nv_rs_dp_sink_lock;
+static bool dp14_dsc_on_uhbr;
 static bool dp_notify_lt;
 static bool dp_manual_at_init;
+static bool dp14_dsc_on_uhbr;
 
 #include "dp_sink_caps.h"
 
@@ -2581,6 +2583,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
@@ -5699,6 +5702,7 @@ int main(void) {{
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
@@ -5730,6 +5734,7 @@ static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }
 #define lockdep_assert_held(m) assert((m)->held)
 #define __ffs(x) ((u32)__builtin_ctz(x))
 static struct mutex nv_rs_dp_sink_lock;
+static bool dp14_dsc_on_uhbr;
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, HDMI=2, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
@@ -5956,6 +5961,17 @@ int main(void) {{
     assert(mock_aux_calls > 0U);
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
     assert(mock_caps_calls > 0U);
+
+    /* 1b. Opt-in dp14_dsc_on_uhbr=1 allows DP 1.4a DSC on UHBR GPU when no live UHBR sink
+     * is connected, and still blocks if another port has a live UHBR sink. */
+    dp14_dsc_on_uhbr = true;
+    assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == 0);
+    dev.dp_sink[1].state = KMS_DP_SINK_LIVE;
+    dev.dp_sink[1].uhbr_known = true;
+    dev.dp_sink[1].uhbr_mask = 0x1U;
+    assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
+    memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+    dp14_dsc_on_uhbr = false;
 
     /* 2. Same C97D UHBR GPU + HBR3-only monitor in the 0.6% margin band (25.8 Gbps <= 25.92 Gbps):
      * allowed to fall through to RM-managed uncompressed HBR3 x4! */
