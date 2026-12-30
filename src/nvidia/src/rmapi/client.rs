@@ -1188,8 +1188,11 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                     0
                 };
             put(params, 0x84, peer_caps);
-            const PEER_STATUS: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
-            crate::le::idx::copy(&mut params[0x90..0x9c], &PEER_STATUS);
+            let mut peer_status: [u8; 12] = [0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0];
+            if atomics {
+                peer_status[3] = 0; // NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_INDEX
+            }
+            crate::le::idx::copy(&mut params[0x90..0x9c], &peer_status);
         } else {
             // Report the reason in read/write status, as _nv000117rm does.
             put(params, 0x84, 0);
@@ -2784,6 +2787,7 @@ pub(crate) mod tests {
         put(&mut buf, 0x80, 2);
         assert_eq!(p2p_get_caps_v2(&TwoGpusAtomics, &mut buf), status::OK);
         assert_eq!(get(&buf, 0x84), 0x57); // 0x47 | ATOMICS (0x10)
+        assert_eq!(buf[0x93], 0); // ATOMICS status OK
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);

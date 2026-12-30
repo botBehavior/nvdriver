@@ -2899,6 +2899,32 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when peer VRAM PTEs between `gpu_a` and `gpu_b` should preserve
+/// `ReadWriteAtomic` (`ATOMIC_DISABLE=0`): either over reciprocal NVLink 2.0 peers or
+/// when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled on an allowed PCIe pair.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        if nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0 {
+            return true;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.

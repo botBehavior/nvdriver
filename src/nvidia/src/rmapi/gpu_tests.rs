@@ -3372,6 +3372,10 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     );
 
     // A peer whose chip has no P2P mailbox is refused the same way; a GM200 has one.
+    let gpu0_id = crate::inventory::CardInventory::card(&node.gpus, 0)
+        .unwrap()
+        .info
+        .gpu_id;
     node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
     for (boot0, expected) in [
         (0x1170_00a2, status::NOT_SUPPORTED.0), // GM107
@@ -3384,6 +3388,18 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
             "boot0={boot0:#x}"
         );
     }
+
+    // Opt-in PCIe P2P atomics (`force_p2p=0x211`) require both the base P2P pair gates and
+    // `FORCE_P2P_ATOMICS_BIT`.
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.force_p2p =
+        crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_ATOMICS_BIT;
+    assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_translating_iommu(gpu1_id, true);
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_translating_iommu(gpu1_id, false);
+    node.gpus.facts_mut(gpu1_id).unwrap().boot0 = 0x1170_00a2; // GM107 lacks P2P mailbox
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
 }
 
 /// 0x12b answers with the peer ids of the link that a P2P object made, and with none before and after it. NVIDIA's

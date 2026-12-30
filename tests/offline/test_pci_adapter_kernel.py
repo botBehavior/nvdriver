@@ -414,6 +414,8 @@ MOCK_PCI_H = """\
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x0020
+#define PCI_EXP_DEVCAP2_ATOMIC_COMP32 0x00000080u
+#define PCI_EXP_DEVCAP2_ATOMIC_COMP64 0x00000100u
 #define PCI_PM_CTRL 0x04
 #define PCI_PM_CTRL_STATE_MASK 0x0003
 #define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
@@ -504,6 +506,7 @@ struct pci_dev *pci_dev_get(struct pci_dev *p);
 void pci_dev_put(struct pci_dev *p);
 int pci_enable_device_mem(struct pci_dev *p);
 void pci_disable_device(struct pci_dev *p);
+int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps);
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name);
 void pci_release_region(struct pci_dev *p, int bar);
 void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long maxlen);
@@ -774,6 +777,11 @@ int pci_enable_device_mem(struct pci_dev *p) {
     return 0;
 }
 void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
+int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
+    (void)p;
+    assert(comp_caps == (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64));
+    return 0;
+}
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name) {
     (void)p; (void)bar; (void)res_name;
     return M.request_region_ret;

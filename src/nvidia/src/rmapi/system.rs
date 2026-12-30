@@ -320,6 +320,13 @@ impl GpuTable {
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
     }
+
+    /// Whether PCIe P2P hardware atomics (`force_p2p=0x211`) are opted in and permitted
+    /// between `gpu_a` and `gpu_b`.
+    pub fn pcie_p2p_atomics_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            && (self.force_p2p & crate::rmapi::client::FORCE_P2P_ATOMICS_BIT) != 0
+    }
 }
 
 impl GpuTable {

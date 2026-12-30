@@ -1687,6 +1687,16 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (pci_is_pcie(pdev)) {
+        int atomic_rc = pci_enable_atomic_ops_to_root(
+            pdev, PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64);
+        if (atomic_rc == 0) {
+            dev_info(&pdev->dev,
+                     "nvidia_rs: PCIe AtomicOp requester enabled (32/64-bit to root)\n");
+        }
+    }
+#endif
     mutex_init(&p->access);
     spin_lock_init(&p->aer_publish_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
