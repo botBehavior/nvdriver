@@ -120,6 +120,7 @@ struct nv_rs_kms_device {
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
     struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
@@ -2663,9 +2664,12 @@ fn main() {{
         lock = latch.index("mutex_lock(&dev->conn_probe_lock);")
         gate = latch.index("kms_dp_uhbr_blocks_manual_dsc(dev)")
         latch_call = latch.index("kms_enable_dp_manual_mode_gsp(dev)")
+        pending = latch.index("kms_dp_sink_obs_pending_locked(dev)")
         self.assertLess(lock, gate)
-        self.assertLess(gate, latch_call)
+        self.assertLess(gate, pending)
+        self.assertLess(pending, latch_call)
         self.assertIn("mutex_unlock(&dev->conn_probe_lock);", latch[latch_call:])
+        self.assertIn("dev->dp_sink_pub_gen[idx] = gen;", source)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -5779,6 +5783,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 

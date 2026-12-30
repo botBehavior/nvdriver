@@ -1159,6 +1159,9 @@ struct nv_rs_kms_device {
 	 * hdmi_sink_gen records the generation stored into hdmi_sink[idx]. */
 	u32 dp_sink_gen[32];
 	u32 hdmi_sink_gen[32];
+	/* Generation last published into dp_sink[] or hdmi_sink[]. dp_sink_gen != dp_sink_pub_gen means an observation
+	 * is still unpublished. Written under conn_probe_lock. */
+	u32 dp_sink_pub_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -7071,17 +7074,32 @@ static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 	return false;
 }
 
+/* Caller holds conn_probe_lock. True while any display has a connection observation whose capabilities are not
+ * yet published. Such a sink may be UHBR, so the latch waits for it. */
+static bool kms_dp_sink_obs_pending_locked(const struct nv_rs_kms_device *dev)
+{
+	u32 i;
+
+	for (i = 0; i < 32U; i++) {
+		if (dev->dp_sink_gen[i] != dev->dp_sink_pub_gen[i])
+			return true;
+	}
+	return false;
+}
+
 /* Latches manual DP mode once the UHBR gate has passed. The gate runs again under conn_probe_lock, which
- * kms_dp_sink_store() takes to publish a sink, so a sink that goes LIVE with UHBR after the first gate
- * cannot land before the latch. Lock order: dp_aux_lock -> conn_probe_lock. */
+ * the sink publish and the observation bump both take. So a sink that goes LIVE with UHBR, or whose
+ * observation is still unpublished, cannot land between the first gate and the latch. Lock order:
+ * dp_aux_lock -> conn_probe_lock. */
 static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev)
 {
 	bool ok;
 
 	mutex_lock(&dev->conn_probe_lock);
-	if (!dev->dp_manual_enabled && kms_dp_uhbr_blocks_manual_dsc(dev)) {
+	if (!dev->dp_manual_enabled &&
+	    (kms_dp_uhbr_blocks_manual_dsc(dev) || kms_dp_sink_obs_pending_locked(dev))) {
 		mutex_unlock(&dev->conn_probe_lock);
-		pr_warn("nvidia_rs_modeset: UHBR sink appeared before the device-wide manual DP mode (0x00731365) latch; refusing\n");
+		pr_warn("nvidia_rs_modeset: UHBR sink or unpublished sink observation before the device-wide manual DP mode (0x00731365) latch; refusing\n");
 		return false;
 	}
 	ok = kms_enable_dp_manual_mode_gsp(dev);
@@ -7418,6 +7436,7 @@ static bool kms_dp_sink_store_checked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return false;
 	}
 	dev->dp_sink[idx] = *slot;
+	dev->dp_sink_pub_gen[idx] = gen;
 	/* Clear dp_link_down_mask on disconnect ONLY when this observation is current. */
 	if (!slot->connected)
 		dev->dp_link_down_mask &= ~dpy_id;
@@ -7466,6 +7485,7 @@ static bool kms_hdmi_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 	mutex_lock(&nv_rs_dp_sink_lock);
 	dev->hdmi_sink[idx] = *slot;
 	dev->hdmi_sink_gen[idx] = gen;
+	dev->dp_sink_pub_gen[idx] = gen;
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	mutex_unlock(&dev->conn_probe_lock);
 	return true;
