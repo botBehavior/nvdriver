@@ -118,6 +118,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     u32 hdmi_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 
@@ -203,6 +204,7 @@ static bool kms_dp_select_sst_rate(const u8 *a, u32 b, bool c, bool d, u32 e, u3
     (void)x1; (void)x2; (void)x3; (void)x4; (void)x5; (void)rc; assert(0); return false;
 }
 static bool kms_dp2x_uhbr_has_rate(u32 m, u32 l, u64 r) { (void)m; (void)l; (void)r; assert(0); return false; }
+static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *d) { (void)d; assert(0); return false; }
 static int nv_rs_modeset_plan_dp_dsc(const u8 *a, u32 b, const u8 *c, u32 d,
                                      const struct nv_rs_dp_dsc_mode *m, struct nv_rs_dp_dsc_plan *p) {
     (void)a; (void)b; (void)c; (void)d; (void)m; (void)p; assert(0); return -EINVAL;
@@ -848,7 +850,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
-    u32 dp_sink_gen[32], hdmi_sink_gen[32];
+    u32 dp_sink_gen[32], hdmi_sink_gen[32], dp_sink_pub_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 

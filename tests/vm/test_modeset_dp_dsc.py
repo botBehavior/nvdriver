@@ -1872,6 +1872,29 @@ int c_test_main(void) {
     assert(kms_enable_dp_manual_mode_gsp(&dev));
     assert(log_n == 1U);
 
+    /* 26b. kms_latch_dp_manual_mode_uhbr_gated: non-UHBR GPUs ignore unpublished observations;
+     * UHBR GPUs refuse while an observation is unpublished and latch once published/retired. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    dev.dp_uhbr_capable = false;
+    dev.dp_sink_gen[1] = 1U;
+    dev.dp_sink_pub_gen[1] = 0U;
+    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
+
+    reset_mock();
+    reset_dev_masks(&dev);
+    dp14_dsc_on_uhbr = true;
+    dev.dp_uhbr_capable = true;
+    dev.dp_sink_gen[1] = 1U;
+    dev.dp_sink_pub_gen[1] = 0U;
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
+    dev.dp_sink_pub_gen[1] = 1U;
+    assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
+    dp14_dsc_on_uhbr = false;
+
     /* 21. Direct Rust FFI edge-case coverage for nv_rs_modeset_calc_dp_sst_watermark(). */
     {
         u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
@@ -2584,6 +2607,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
+            extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
             extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
@@ -2662,14 +2686,18 @@ fn main() {{
         source = MODESET_SOURCE.read_text()
         latch = extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated(")
         lock = latch.index("mutex_lock(&dev->conn_probe_lock);")
+        uhbr_cap = latch.index("dev->dp_uhbr_capable")
         gate = latch.index("kms_dp_uhbr_blocks_manual_dsc(dev)")
         latch_call = latch.index("kms_enable_dp_manual_mode_gsp(dev)")
         pending = latch.index("kms_dp_sink_obs_pending_locked(dev)")
-        self.assertLess(lock, gate)
+        self.assertLess(lock, uhbr_cap)
+        self.assertLess(uhbr_cap, gate)
         self.assertLess(gate, pending)
         self.assertLess(pending, latch_call)
         self.assertIn("mutex_unlock(&dev->conn_probe_lock);", latch[latch_call:])
         self.assertIn("dev->dp_sink_pub_gen[idx] = gen;", source)
+        query = extract_function(source, "static int kms_query_connectors(")
+        self.assertIn("dev->dp_sink_pub_gen[bit] = sink_obs_gen[bit];", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -3498,6 +3526,7 @@ struct nv_rs_kms_device {{
     u32 hdmi_dpy_mask;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
+    u32 dp_sink_pub_gen[32];
     pthread_mutex_t conn_probe_lock;
     pthread_mutex_t commit_lock;
     struct {{

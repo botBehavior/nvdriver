@@ -5001,6 +5001,20 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
 		WRITE_ONCE(dev->edp_dpy_mask, edp_mask);
 		dev->hdmi_dpy_mask = hdmi_mask;
+		if (probe_ok && dev->rm_disp_ready) {
+			/* Outputs outside dp_mask|hdmi_mask (e.g. DVI/VGA) have no sink-cache
+			 * publisher; retire their current observation so they never block
+			 * kms_dp_sink_obs_pending_locked(). */
+			for (bit = 0; bit < 32U; bit++) {
+				u32 id = 1U << bit;
+
+				if ((supported_mask & id) != 0U &&
+				    ((dp_mask | hdmi_mask) & id) == 0U &&
+				    sink_obs_gen[bit] != 0U &&
+				    dev->dp_sink_gen[bit] == sink_obs_gen[bit])
+					dev->dp_sink_pub_gen[bit] = sink_obs_gen[bit];
+			}
+		}
 		dev->connector_probe_ok = true;
 		mutex_unlock(&dev->conn_probe_lock);
 	}
@@ -7097,6 +7111,7 @@ static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev)
 
 	mutex_lock(&dev->conn_probe_lock);
 	if (!dev->dp_manual_enabled &&
+	    dev->dp_uhbr_capable &&
 	    (kms_dp_uhbr_blocks_manual_dsc(dev) || kms_dp_sink_obs_pending_locked(dev))) {
 		mutex_unlock(&dev->conn_probe_lock);
 		pr_warn("nvidia_rs_modeset: UHBR sink or unpublished sink observation before the device-wide manual DP mode (0x00731365) latch; refusing\n");
