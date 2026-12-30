@@ -78,7 +78,6 @@ static struct mutex nv_rs_dp_sink_lock;
 static bool dp14_dsc_on_uhbr;
 static bool dp_notify_lt;
 static bool dp_manual_at_init;
-static bool dp14_dsc_on_uhbr;
 
 #include "dp_sink_caps.h"
 
@@ -2584,6 +2583,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
+            extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
@@ -2656,6 +2656,19 @@ fn main() {{
                 check=True,
             )
             self._run_probe(probe, "dp14_dsc_link_training", cwd=tmp)
+
+    def test_uhbr_manual_latch_rechecks_gate_under_conn_probe_lock(self):
+        source = MODESET_SOURCE.read_text()
+        latch = extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated(")
+        lock = latch.index("mutex_lock(&dev->conn_probe_lock);")
+        gate = latch.index("kms_dp_uhbr_blocks_manual_dsc(dev)")
+        latch_call = latch.index("kms_enable_dp_manual_mode_gsp(dev)")
+        self.assertLess(lock, gate)
+        self.assertLess(gate, latch_call)
+        self.assertIn("mutex_unlock(&dev->conn_probe_lock);", latch[latch_call:])
+        train = extract_function(source, "static bool kms_train_dp_link_locked(")
+        self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
+        self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -5969,6 +5982,12 @@ int main(void) {{
     dev.dp_sink[1].state = KMS_DP_SINK_LIVE;
     dev.dp_sink[1].uhbr_known = true;
     dev.dp_sink[1].uhbr_mask = 0x1U;
+    assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
+    memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+
+    /* 1c. A live sink whose 0x2215 read failed (uhbr_known=0) may be UHBR, so it still blocks. */
+    dev.dp_sink[1].state = KMS_DP_SINK_LIVE;
+    dev.dp_sink[1].uhbr_known = false;
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
     memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
     dp14_dsc_on_uhbr = false;

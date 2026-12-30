@@ -7047,6 +7047,8 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 			      NV5070_CMD_SET_SOR_FLUSH_MODE, params, sizeof(params)) == 0;
 }
 
+/* stock divergence SD-4995: opt-in dp14_dsc_on_uhbr. Only a live sink positively known to lack UHBR is
+ * ignored; a live sink whose 0x2215 read failed may still be UHBR and keeps blocking. */
 static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 {
 	u32 i;
@@ -7058,14 +7060,31 @@ static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 	mutex_lock(&nv_rs_dp_sink_lock);
 	for (i = 0; i < 32U; i++) {
 		if (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
-		    dev->dp_sink[i].uhbr_known &&
-		    dev->dp_sink[i].uhbr_mask != 0U) {
+		    (!dev->dp_sink[i].uhbr_known || dev->dp_sink[i].uhbr_mask != 0U)) {
 			mutex_unlock(&nv_rs_dp_sink_lock);
 			return true;
 		}
 	}
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	return false;
+}
+
+/* Latches manual DP mode once the UHBR gate has passed. The gate runs again under conn_probe_lock, which
+ * kms_dp_sink_store() takes to publish a sink, so a sink that goes LIVE with UHBR after the first gate
+ * cannot land before the latch. Lock order: dp_aux_lock -> conn_probe_lock. */
+static bool kms_latch_dp_manual_mode_uhbr_gated(struct nv_rs_kms_device *dev)
+{
+	bool ok;
+
+	mutex_lock(&dev->conn_probe_lock);
+	if (!dev->dp_manual_enabled && kms_dp_uhbr_blocks_manual_dsc(dev)) {
+		mutex_unlock(&dev->conn_probe_lock);
+		pr_warn("nvidia_rs_modeset: UHBR sink appeared before the device-wide manual DP mode (0x00731365) latch; refusing\n");
+		return false;
+	}
+	ok = kms_enable_dp_manual_mode_gsp(dev);
+	mutex_unlock(&dev->conn_probe_lock);
+	return ok;
 }
 
 static bool kms_dp2x_uhbr_has_rate(u32 uhbr_mask, u32 lanes, u64 req_mbps)
@@ -8653,7 +8672,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			}
 		}
 
-		manual_ok = kms_enable_dp_manual_mode_gsp(dev);
+		manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);
 		if (!manual_ok) {
 			memset(out_plan, 0, sizeof(*out_plan));
 			return kms_fail(false, "dpy 0x%x: RM refused manual DP mode (0x00731365)", dpy_id);
