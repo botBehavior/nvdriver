@@ -601,6 +601,8 @@ static struct {
     int dma_mask_ret;
     int dma_widen_ret;
     int ro_clear_fail_count;
+    int atomic_ops_ret;
+    int atomic_ops_calls;
     int pm_rt_enabled;
     int pm_rt_resume_get_ret;
     int pm_rt_resume_get_calls;
@@ -780,7 +782,8 @@ void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
 int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
     (void)p;
     assert(comp_caps == (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64));
-    return 0;
+    M.atomic_ops_calls++;
+    return M.atomic_ops_ret;
 }
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name) {
     (void)p; (void)bar; (void)res_name;
@@ -1024,6 +1027,14 @@ static void test_bar_index_open_and_ro(void)
     M.fail_iomap = true;
     assert(nv_rs_pci_open(&pdev, &p) == -ENOMEM && pdev.refcount == 1);
     M.fail_iomap = false;
+
+    /* A refused AtomicOp requester enable is not fatal: the open still succeeds. */
+    M.atomic_ops_ret = -EOPNOTSUPP;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_ops_calls == 1);
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    M.atomic_ops_ret = 0;
 
     /* Relaxed Ordering param callback & deferred restore via nv_rs_pci_ro_exit() */
     struct kernel_param kp = {

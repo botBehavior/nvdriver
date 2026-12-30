@@ -3389,12 +3389,19 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         );
     }
 
-    // Opt-in PCIe P2P atomics (`force_p2p=0x211`) require both the base P2P pair gates and
-    // `FORCE_P2P_ATOMICS_BIT`.
+    // Opt-in PCIe P2P atomics (`force_p2p=0x211`) require both the base P2P pair gates,
+    // `FORCE_P2P_ATOMICS_BIT`, and the AtomicOp requester enabled on both peers.
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
     node.gpus.force_p2p =
         crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_ATOMICS_BIT;
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_requester(gpu0_id, true);
+    node.gpus.set_atomic_requester(gpu1_id, true);
     assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    // A refused AtomicOp requester enable on the peer leaves its atomics denied.
+    node.gpus.set_atomic_requester(gpu1_id, false);
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus.set_atomic_requester(gpu1_id, true);
     node.gpus.set_translating_iommu(gpu1_id, true);
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
     node.gpus.set_translating_iommu(gpu1_id, false);
