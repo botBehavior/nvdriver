@@ -497,7 +497,7 @@ MODULE_PARM_DESC(ca_sst, "CA7D firmware DisplayPort SST handover");
 static bool dp14_dsc_on_uhbr;
 module_param(dp14_dsc_on_uhbr, bool, 0444);
 MODULE_PARM_DESC(dp14_dsc_on_uhbr,
-		 "Allow DP 1.4a DSC manual mode on DP 2.1 UHBR GPUs when no UHBR sink is connected (default 0)");
+		 "Allow DP 1.4a DSC manual mode on DP 2.1 UHBR GPUs when no UHBR sink is connected (default 0). Manual mode stays latched until device reset, so a UHBR sink connected later loses its UHBR modes until then");
 /* Backward compatibility for existing installations and boot profiles. */
 module_param_named(hp_x34_165, ca_rgb8, bool, 0444);
 module_param_named(hp_sst_trial, ca_sst, bool, 0444);
@@ -7048,7 +7048,8 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 }
 
 /* stock divergence SD-4995: opt-in dp14_dsc_on_uhbr. Only a live sink positively known to lack UHBR is
- * ignored; a live sink whose 0x2215 read failed may still be UHBR and keeps blocking. */
+ * ignored. A live sink whose 0x2215 read failed, and a connected sink whose capability read failed (unread),
+ * may still be UHBR and keep blocking. A confirmed-disconnected port does not block. */
 static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 {
 	u32 i;
@@ -7059,8 +7060,9 @@ static bool kms_dp_uhbr_blocks_manual_dsc(struct nv_rs_kms_device *dev)
 		return true;
 	mutex_lock(&nv_rs_dp_sink_lock);
 	for (i = 0; i < 32U; i++) {
-		if (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
-		    (!dev->dp_sink[i].uhbr_known || dev->dp_sink[i].uhbr_mask != 0U)) {
+		if (dev->dp_sink[i].unread ||
+		    (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
+		     (!dev->dp_sink[i].uhbr_known || dev->dp_sink[i].uhbr_mask != 0U))) {
 			mutex_unlock(&nv_rs_dp_sink_lock);
 			return true;
 		}
@@ -9850,6 +9852,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	if (!aux_rd_ok) {
 		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
+		slot.unread = 1U;
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
@@ -9863,6 +9866,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		slot.connected = 1U;
 		slot.aux_rd = aux_rd;
 		slot.ext_block = ext_block ? 1U : 0U;
+		slot.unread = 1U;
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}

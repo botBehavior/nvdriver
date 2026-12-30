@@ -5990,6 +5990,17 @@ int main(void) {{
     dev.dp_sink[1].uhbr_known = false;
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
     memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+
+    /* 1d. A connected sink whose capability read failed (FAKE, unread=1) may be UHBR, so it still blocks. */
+    dev.dp_sink[1].state = KMS_DP_SINK_FAKE;
+    dev.dp_sink[1].unread = 1U;
+    assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
+    memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+
+    /* 1e. A confirmed-disconnected port (FAKE, unread=0) does not block. */
+    dev.dp_sink[1].state = KMS_DP_SINK_FAKE;
+    assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == 0);
+    memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
     dp14_dsc_on_uhbr = false;
 
     /* 2. Same C97D UHBR GPU + HBR3-only monitor in the 0.6% margin band (25.8 Gbps <= 25.92 Gbps):
