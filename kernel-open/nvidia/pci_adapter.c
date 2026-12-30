@@ -1688,7 +1688,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
-    /* Opt-in PCIe AtomicOp requester (a divergence from stock). A refusal (no routing or
+    /* Opt-in PCIe AtomicOp requester (stock divergence SD-4994; runs on every PCIe open,
+     * not only with force_p2p=0x211). A refusal (no routing or
      * completer support upstream) is not fatal; the device's AtomicOpReq stays clear and
      * rmapi_node.c keeps peer atomics off for it. */
     if (pci_is_pcie(pdev)) {
