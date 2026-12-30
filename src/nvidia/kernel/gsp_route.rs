@@ -32846,7 +32846,8 @@ mod tests {
                     let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
                     assert_eq!(len, if ptr != 0 && size <= 5 { size as usize } else { 0 });
                     let mut nested = std::vec![0xa5u8; len];
-                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, false);
+                    let result =
+                        dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, false);
                     assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}, ptr {ptr}");
                     if status == 0 {
                         assert_eq!(nested, [0, 1, 0, 1, 1]);
@@ -32883,7 +32884,8 @@ mod tests {
                 let plan = Node::msenc_caps_v1_r620_nested(&top, &params).expect("r620 nested plan");
                 assert_eq!(plan.len, 6);
                 let mut nested = [0xa5u8; 6];
-                let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
+                let result =
+                    dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
                 assert_eq!((result, rd(&top, 28)), (Some(0), 0));
                 assert_eq!(nested, [0, 1, 0, 1, 1, 0]);
             });
@@ -32909,7 +32911,8 @@ mod tests {
                     wr(&mut params, 0, size);
                     wr(&mut params, 8, 0x1000);
                     let mut nested = std::vec![0xa5u8; size as usize];
-                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
+                    let result =
+                        dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
                     assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}");
                     assert_eq!(nested, std::vec![0xa5u8; size as usize], "size {size} nested");
                 }

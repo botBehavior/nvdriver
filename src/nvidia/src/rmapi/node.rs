@@ -1392,13 +1392,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let len = word(params, 0);
         let ptr = quad(params, 8);
         // Only the six-byte R620+ table is copied. Other sizes keep the native error ordering.
-        (len == 6 && ptr != 0).then_some(
-            Nested {
-                input: ptr,
-                output: ptr,
-                len: len as usize,
-            },
-        )
+        (len == 6 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: len as usize,
+        })
     }
 
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
