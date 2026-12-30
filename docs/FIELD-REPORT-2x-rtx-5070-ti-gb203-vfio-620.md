@@ -20,15 +20,19 @@ Redacted: hostnames, user names, local paths, GPU UUIDs, and serial numbers. No 
 ## Reproduction
 
 ```sh
-# 1. Build bare v0.5.0 (be3dcf1c) modules and modeset bridge
+# 1. Build bare v0.5.0 (be3dcf1c) modules, modeset bridge, and repo test binaries
 make LLVM=1 modules
 python3 tools/check_kernel_module.py
 make LLVM=1 NV_RS_MODESET_RELEASE=620.85.02 modeset-bridge
 python3 tools/check_modeset_symbol_conformance.py
+mkdir -p target/vk
+cc -O2 tools/vm/vulkan_smoke.c -lvulkan -o target/vk/vulkan_smoke
+cc -O2 tools/cuda_multigpu_parity.c -ldl -o target/cuda-multigpu-parity
+cc -O2 tools/cuda_vmm_p2p_parity.c -ldl -o target/cuda-vmm-p2p-parity
 
-# 2. Single-GPU Stage 2 VFIO run (4 GiB guest RAM)
+# 2. Single-GPU Stage 2 VFIO run (4 GiB guest RAM; mount local GBM/EGL harness dir if running fbo_dmabuf_repro)
 sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
-  --driver rust --bdf <gpu0_bdf> --rombar-off \
+  --driver rust --bdf <gpu0_bdf> --rombar-off --home-mount <bin_dir> \
   --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1' \
   --cmd 'sh -c "
     rm -f /dev/nvidiactl /dev/nvidia0
@@ -37,16 +41,21 @@ sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
     insmod /repo/kernel-open/nvidia_rs_modeset.ko
     insmod /repo/kernel-open/nvidia_rs_drm.ko modeset=1 fbdev=0 compat_drm_name=1
     ln -sf /dev/nvidia-rs-modeset /dev/nvidia-modeset
-    nvidia-smi -L
-    vulkan_smoke /dev/dri/card0
-    fbo_dmabuf_repro /dev/dri/card0
-    python3 /repo/tools/vm/ga10x_cuda_smoke.py
-    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset
+    rc=0
+    (
+      set -e
+      nvidia-smi -L
+      /repo/target/vk/vulkan_smoke /dev/dri/card0
+      <bin_dir>/fbo_dmabuf_repro /dev/dri/card0
+      python3 /repo/tools/vm/ga10x_cuda_smoke.py
+    ) || rc=\$?
+    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset || { [ \"\$rc\" -ne 0 ] || rc=1; }
+    exit \"\$rc\"
   "'
 
 # 3. Dual-GPU Stage 2 + cross-GPU DMA-BUF + P2P VFIO run (4 GiB guest RAM)
 sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
-  --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+  --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off --home-mount <bin_dir> \
   --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1 force_p2p=0x11 dyn_bar1_p2p=1' \
   --cmd 'sh -c "
     rm -f /dev/nvidiactl /dev/nvidia0 /dev/nvidia1
@@ -56,16 +65,23 @@ sudo env NV_RS_VM_RAM_MB=4096 python3 tools/vm/run_vfio_guest.py \
     insmod /repo/kernel-open/nvidia_rs_modeset.ko
     insmod /repo/kernel-open/nvidia_rs_drm.ko modeset=1 fbdev=0 compat_drm_name=1
     ln -sf /dev/nvidia-rs-modeset /dev/nvidia-modeset
-    vulkan_smoke /dev/dri/card0 && vulkan_smoke /dev/dri/card1
-    fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
-    fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
-    cuda-multigpu-parity && cuda-vmm-p2p-parity
-    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset
+    rc=0
+    (
+      set -e
+      /repo/target/vk/vulkan_smoke /dev/dri/card0
+      /repo/target/vk/vulkan_smoke /dev/dri/card1
+      <bin_dir>/fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
+      <bin_dir>/fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
+      /repo/target/cuda-multigpu-parity
+      /repo/target/cuda-vmm-p2p-parity
+    ) || rc=\$?
+    rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset || { [ \"\$rc\" -ne 0 ] || rc=1; }
+    exit \"\$rc\"
   "'
 
 # 4. Paired Stock 620.85.02 dual-GPU graphics control (8 GiB guest RAM)
 sudo env NV_RS_VM_RAM_MB=8192 python3 tools/vm/run_vfio_guest.py \
-  --driver stock --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+  --driver stock --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off --home-mount <bin_dir> \
   --modparams 'NVreg_RegistryDwords="RmOverrideInternalTimeoutsMs=30000;RmDefaultTimeout=30000"' \
   --cmd 'sh -c "
     # --driver stock loads nvidia.ko + nvidia-uvm.ko; load stock modeset/drm for /dev/dri/card*
@@ -73,30 +89,40 @@ sudo env NV_RS_VM_RAM_MB=8192 python3 tools/vm/run_vfio_guest.py \
     (insmod \"\$KDIR/nvidia-modeset.ko\" 2>/dev/null || (zstd -dc \"\$KDIR/nvidia-modeset.ko.zst\" > /tmp/nvidia-modeset.ko && insmod /tmp/nvidia-modeset.ko))
     (insmod \"\$KDIR/nvidia-drm.ko\" modeset=1 fbdev=0 2>/dev/null || (zstd -dc \"\$KDIR/nvidia-drm.ko.zst\" > /tmp/nvidia-drm.ko && insmod /tmp/nvidia-drm.ko modeset=1 fbdev=0))
     mknod -m 0666 /dev/nvidia-modeset c 195 254 2>/dev/null || true
-    vulkan_smoke /dev/dri/card0 && vulkan_smoke /dev/dri/card1
-    fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
-    fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
-    cuda-multigpu-parity
-    rmmod nvidia_drm && rmmod nvidia_modeset
+    rc=0
+    (
+      set -e
+      /repo/target/vk/vulkan_smoke /dev/dri/card0
+      /repo/target/vk/vulkan_smoke /dev/dri/card1
+      <bin_dir>/fbo_dmabuf_repro /dev/dri/card0 /dev/dri/card1
+      <bin_dir>/fbo_dmabuf_repro /dev/dri/card1 /dev/dri/card0
+      /repo/target/cuda-multigpu-parity
+    ) || rc=\$?
+    rmmod nvidia_drm && rmmod nvidia_modeset || { [ \"\$rc\" -ne 0 ] || rc=1; }
+    exit \"\$rc\"
   "'
 
 # 5. Paired dual-GPU llama.cpp runs (16 GiB guest RAM; identical --cmd on rust and stock)
+# Stage llama.cpp CUDA binaries under <workdir>/bin and GGUF files under <workdir>/models,
+# exposed at the same absolute path in the guest via --home-mount <workdir>.
 sudo env NV_RS_VM_RAM_MB=16384 python3 tools/vm/run_vfio_guest.py \
   --driver rust --bdf <gpu0_bdf> --bdf <gpu1_bdf> --rombar-off \
+  --home-mount <workdir> \
   --modparams 'ga10x_gsp_rm=620.85.02 compat_chardev_major=1 force_p2p=0x11 dyn_bar1_p2p=1' \
   --cmd 'sh -c "
-    llama-completion -m smollm2-135m-instruct-q4_k_m.gguf \
+    set -e
+    <workdir>/bin/llama-completion -m <workdir>/models/smollm2-135m-instruct-q4_k_m.gguf \
       -p \"Explain in 3 concise bullets why GPUs accelerate matrix multiplication:\" \
       --temp 0 --seed 42 -ngl 99 -ts 1,1 -n 64 -no-cnv --no-display-prompt -lm none | sha256sum
-    llama-completion -m qwen2.5-7b-instruct-q4_k_m.gguf \
+    <workdir>/bin/llama-completion -m <workdir>/models/qwen2.5-7b-instruct-q4_k_m.gguf \
       -p \"Explain in 3 concise bullets why GPUs accelerate matrix multiplication:\" \
       --temp 0 --seed 42 -ngl 99 -ts 1,1 -n 48 -no-cnv --no-display-prompt -lm none | sha256sum
-    llama-bench -m qwen2.5-7b-instruct-q4_k_m.gguf -ngl 99 -ts 1/1 -sm layer -lm none -r 3 -p 512 -n 128
-    cuda-multigpu-parity
+    <workdir>/bin/llama-bench -m <workdir>/models/qwen2.5-7b-instruct-q4_k_m.gguf -ngl 99 -ts 1/1 -sm layer -lm none -r 3 -p 512 -n 128
+    /repo/target/cuda-multigpu-parity
   "'
 ```
 
-(`vulkan_smoke` is compiled from `tools/vm/vulkan_smoke.c`; headless `Hyprland`, `ffmpeg` NVENC/NVDEC, `mpv` `--vo=gpu --gpu-context=waylandvk|wayland --hwdec=nvdec --frames=30`, and `Xwayland :99` + `glxinfo -B` ran inside the same Stage 2 guest sessions; `fbo_dmabuf_repro`, `cuda-multigpu-parity`, and `cuda-vmm-p2p-parity` are local GBM/EGL and CUDA P2P test binaries built against the host headers.)
+(`vulkan_smoke`, `cuda-multigpu-parity`, and `cuda-vmm-p2p-parity` are built directly from this repository's `tools/vm/vulkan_smoke.c`, `tools/cuda_multigpu_parity.c`, and `tools/cuda_vmm_p2p_parity.c` under `/repo/target/`; `fbo_dmabuf_repro` is an external local GBM/EGL/GLES3 FBO + `dma-buf` import harness exposed via `--home-mount <bin_dir>`, and `llama-completion`/`llama-bench` are upstream `llama.cpp` CUDA binaries staged alongside the GGUF models under `--home-mount <workdir>`. Headless `Hyprland`, `ffmpeg` NVENC/NVDEC, `mpv` `--vo=gpu --gpu-context=waylandvk|wayland --hwdec=nvdec --frames=30`, and `Xwayland :99` + `glxinfo -B` ran inside the same Stage 2 guest sessions.)
 
 ## 1. Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, zero stock) vs Stage 1 vs Stock `620.85.02`
 
