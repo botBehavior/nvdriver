@@ -6681,6 +6681,18 @@ fn dev_get_caps_v1_gsp(
             }
         }
     } else {
+        if r620_userspace && is_r580_gsp {
+            // R620+ callers on R580 GSP-RM keep the pre-PR size statuses: only a 6-byte table
+            // is admitted, and the status is checked before the pointer is read.
+            if req_len > 6 {
+                wr(top, 28, nv_rs_core::rmapi::status::OUT_OF_RANGE.0);
+                return Some(0);
+            }
+            if req_len < 5 {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+        }
         let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
         let exact_table = cmd != CMD_MSENC_GET_CAPS && req_len != tbl_len;
         if ptr == 0 || req_len == 0 || req_len > 64 || nested.len() < req_len || exact_table {
@@ -32880,6 +32892,28 @@ mod tests {
             assert_eq!(&sent[H..H + 5], &[0xa5; 5]);
             assert_eq!(&sent[H + 5..H + 8], &[0, 0, 0]);
             assert_eq!(rd(&sent, H + 8), 0);
+        });
+    }
+
+    #[test]
+    fn msenc_caps_v1_r620_userspace_on_580_gsp_keeps_size_status() {
+        const CMD: u32 = 0x0080_1b01;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).unwrap();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                for (size, status) in [(4, 0x1f), (7, 0x5b), (64, 0x5b)] {
+                    let mut params = [0u8; 16];
+                    wr(&mut params, 0, size);
+                    wr(&mut params, 8, 0x1000);
+                    let mut nested = std::vec![0xa5u8; size as usize];
+                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested, true);
+                    assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}");
+                    assert_eq!(nested, std::vec![0xa5u8; size as usize], "size {size} nested");
+                }
+            });
         });
     }
 

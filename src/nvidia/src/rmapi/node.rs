@@ -1391,7 +1391,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let len = word(params, 0);
         let ptr = quad(params, 8);
-        (len > crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32 && len <= 64 && ptr != 0).then_some(
+        // Only the six-byte R620+ table is copied. Other sizes keep the native error ordering.
+        (len == 6 && ptr != 0).then_some(
             Nested {
                 input: ptr,
                 output: ptr,
