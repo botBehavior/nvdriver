@@ -127,7 +127,7 @@ sudo env NV_RS_VM_RAM_MB=16384 python3 tools/vm/run_vfio_guest.py \
   ```sh
   git clone https://github.com/ggml-org/llama.cpp
   git -C llama.cpp checkout 218c576
-  cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+  cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release
   cmake --build llama.cpp/build --target llama-completion llama-bench -j
   mkdir -p <workdir>/bin
   cp llama.cpp/build/bin/llama-completion llama.cpp/build/bin/llama-bench <workdir>/bin/
@@ -135,7 +135,7 @@ sudo env NV_RS_VM_RAM_MB=16384 python3 tools/vm/run_vfio_guest.py \
 
 - **GGUF models:** place `smollm2-135m-instruct-q4_k_m.gguf` and `qwen2.5-7b-instruct-q4_k_m.gguf` under `<workdir>/models/`, then check them against the SHA-256 values in section 2.
 - **`fbo_dmabuf_repro`:** an external GBM/EGL/GLES3 FBO and `dma-buf` import harness. Its source is not in this repository and this report does not include it, so the cross-GPU DMA-BUF steps cannot be reproduced from this document alone. Place the built executable at `<bin_dir>/fbo_dmabuf_repro` with mode `0755`, so that the absolute path in the commands above resolves through `--home-mount <bin_dir>`.
-- The commands use absolute guest paths and do not rely on `PATH`.
+- `llama-completion`, `llama-bench`, `fbo_dmabuf_repro`, and the `/repo/target/` test binaries are invoked by absolute guest path. The system commands in the reproduction (`nvidia-smi`, `python3`, `mknod`, `insmod`, `rmmod`, `sha256sum`) are resolved through the guest `PATH`.
 
 ## 1. Stage 2 (`nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`, zero stock) vs Stage 1 vs Stock `620.85.02`
 
