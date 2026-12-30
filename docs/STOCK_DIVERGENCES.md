@@ -2565,6 +2565,17 @@ Existing entries keep their original numbers.
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
 
+### SD-4994: PCIe AtomicOp requester is enabled during PCI open rather than gated on a peer-atomics request
+
+- **Stock:** 620.73.04 `nvidia.ko` does not call `pci_enable_atomic_ops_to_root()` unconditionally on every PCIe
+  device open; consumer PCIe P2P atomics are disabled by default.
+- **nvdriver:** `nv_rs_pci_open()` calls `pci_enable_atomic_ops_to_root(pdev, PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64)` on every PCIe GPU open (regardless of `force_p2p`), logs and continues on refusal (e.g. a chipset slot without upstream AtomicOp routing), and `rmapi_node.c` reads back `DevCtl2.ATOMIC_REQ` so peer PTE atomics and NVML `ATOMICS_SUPPORTED` stay disabled unless both `force_p2p=0x211` and both peers' requesters are enabled.
+- **Why:** enabling the requester at PCI probe lets `force_p2p=0x211` use real hardware PCIe AtomicOps on capable root ports while keeping ordinary PCI open successful and keeping atomics off on incapable slots (such as a chipset-attached GPU).
+- **Stock's likely reason:** guess: stock validates AtomicOp topology through its own platform whitelist / RM P2P initialization rather than unconditionally setting `DevCtl2.ATOMIC_REQ` at probe.
+- **Suspect it when:** a PCIe GPU on an AtomicOp-capable root port has `DevCtl2.ATOMIC_REQ` set after `nvidia_rs` probe even with default `force_p2p=0x11`, or a device/switch quirk misbehaves when `ATOMIC_REQ` is enabled despite no peer atomic traffic.
+- **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`, comment `stock divergence SD-4994`), `kernel-open/nvidia/rmapi_node.c` (`nv_rs_dev_atomic_requester_enabled`), `src/nvidia/src/rmapi/system.rs` (`pcie_p2p_atomics_allowed_pair`).
+- **Status:** open.
+
 ## NVLink
 
 ### SD-5180: GV100 runtime GPC MMU mirroring checks the GR reset bit

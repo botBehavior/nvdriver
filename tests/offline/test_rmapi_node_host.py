@@ -197,6 +197,9 @@ MOCK_HEADERS: dict[str, str] = {
         #define PCI_EXP_LNKSTA 0x12
         #define PCI_EXP_LNKCAP 0x0c
         #define PCI_EXP_DEVCTL 0x08
+        #define PCI_EXP_DEVCTL2 0x28
+        #define PCI_EXP_DEVCTL2_ATOMIC_REQ 0x0040u
+        #define PCIBIOS_SUCCESSFUL 0
         #define PCI_EXP_LNKSTA_CLS 0x000fu
         #define PCI_EXP_LNKSTA_NLW 0x03f0u
         #define PCI_EXP_LNKSTA_NLW_SHIFT 4
