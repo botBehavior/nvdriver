@@ -415,8 +415,12 @@ MOCK_PCI_H = """\
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x0020
 #define PCI_EXP_DEVCAP2 0x24
+#define PCI_EXP_DEVCAP2_ATOMIC_ROUTE 0x00000040u
 #define PCI_EXP_DEVCAP2_ATOMIC_COMP32 0x00000080u
 #define PCI_EXP_DEVCAP2_ATOMIC_COMP64 0x00000100u
+#define PCI_EXP_DEVCTL2 0x28
+#define PCI_EXP_DEVCTL2_ATOMIC_REQ 0x0040u
+#define PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK 0x0080u
 #define PCI_PM_CTRL 0x04
 #define PCI_PM_CTRL_STATE_MASK 0x0003
 #define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
@@ -508,6 +512,8 @@ void pci_dev_put(struct pci_dev *p);
 int pci_enable_device_mem(struct pci_dev *p);
 void pci_disable_device(struct pci_dev *p);
 int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps);
+struct pci_dev *pci_upstream_bridge(struct pci_dev *p);
+struct pci_dev *pcie_find_root_port(struct pci_dev *p);
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name);
 void pci_release_region(struct pci_dev *p, int bar);
 void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long maxlen);
@@ -606,6 +612,13 @@ static struct {
     int atomic_ops_ret;
     int atomic_ops_calls;
     u32 atomic_devcap2;
+    u16 atomic_ep_devctl2;
+    struct pci_dev *mock_upstream_bridge;
+    struct pci_dev *mock_root_port;
+    u32 bridge_devcap2;
+    u16 bridge_devctl2;
+    u32 rp_devcap2;
+    u16 rp_devctl2;
     int pm_rt_enabled;
     int pm_rt_resume_get_ret;
     int pm_rt_resume_get_calls;
@@ -788,6 +801,17 @@ int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
     M.atomic_ops_calls++;
     return M.atomic_ops_ret;
 }
+struct pci_dev *pci_upstream_bridge(struct pci_dev *p) {
+    if (p == M.mock_root_port)
+        return NULL;
+    if (p == M.mock_upstream_bridge)
+        return M.mock_root_port;
+    return M.mock_upstream_bridge ? M.mock_upstream_bridge : M.mock_root_port;
+}
+struct pci_dev *pcie_find_root_port(struct pci_dev *p) {
+    (void)p;
+    return M.mock_root_port;
+}
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name) {
     (void)p; (void)bar; (void)res_name;
     return M.request_region_ret;
@@ -854,11 +878,21 @@ int pci_read_config_dword(const struct pci_dev *p, int where, u32 *val) {
 int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val) {
     if (pos == PCI_EXP_DEVCTL) { *val = p->pcie_devctl; return 0; }
     if (pos == PCI_EXP_DEVSTA) { *val = p->pcie_devsta; return 0; }
+    if (pos == PCI_EXP_DEVCTL2) {
+        if (p == M.mock_upstream_bridge) { *val = M.bridge_devctl2; return PCIBIOS_SUCCESSFUL; }
+        if (p == M.mock_root_port) { *val = M.rp_devctl2; return PCIBIOS_SUCCESSFUL; }
+        *val = M.atomic_ep_devctl2;
+        return PCIBIOS_SUCCESSFUL;
+    }
     return -EINVAL;
 }
 int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val) {
-    (void)p;
-    if (pos == PCI_EXP_DEVCAP2) { *val = M.atomic_devcap2; return PCIBIOS_SUCCESSFUL; }
+    if (pos == PCI_EXP_DEVCAP2) {
+        if (p == M.mock_upstream_bridge) { *val = M.bridge_devcap2; return PCIBIOS_SUCCESSFUL; }
+        if (p == M.mock_root_port) { *val = M.rp_devcap2; return PCIBIOS_SUCCESSFUL; }
+        *val = M.atomic_devcap2;
+        return PCIBIOS_SUCCESSFUL;
+    }
     return -EINVAL;
 }
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
@@ -1037,27 +1071,71 @@ static void test_bar_index_open_and_ro(void)
     M.fail_iomap = false;
 
     /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
-     * false even when endpoint DEVCAP2 advertises 32/64-bit completer support. */
+     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit. */
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.atomic_ops_ret = -EOPNOTSUPP;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(M.atomic_ops_calls == 1);
     assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
-    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0. */
+    /* rc=0 without ATOMIC_REQ set in read-back DEVCTL2 keeps atomic_ops_enabled false. */
     M.atomic_ops_ret = 0;
+    M.atomic_ep_devctl2 = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
-    /* Both rc=0 and endpoint 32/64-bit completer bits enable nv_rs_pci_atomic_ops_enabled. */
+    /* Both rc=0 and endpoint 32/64-bit completer bits enable nv_rs_pci_atomic_ops_enabled.
+     * Verify root-port ATOMIC_ROUTE and bridge/root-port ATOMIC_EGRESS_BLOCK gating. */
+    struct pci_dev sw_port, rp_dev;
+    struct pci_bus sw_bus, rp_bus;
+    init_pdev(&sw_port, &sw_bus, true);
+    init_pdev(&rp_dev, &rp_bus, true);
+    M.mock_upstream_bridge = &sw_port;
+    M.mock_root_port = &rp_dev;
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+    /* Bridge blocking egress disables both enabled and root_route. */
+    M.bridge_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    M.bridge_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
+    M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    M.rp_devctl2 = 0;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
-    assert(nv_rs_pci_atomic_ops_enabled(p));
+    assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    nv_rs_pci_put(p);
+    /* Root port blocking egress also disables both enabled and root_route. */
+    M.bridge_devctl2 = 0;
+    M.rp_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    nv_rs_pci_put(p);
+    /* Root port without ATOMIC_ROUTE keeps enabled=true (same-switch) but root_route=false. */
+    M.rp_devctl2 = 0;
+    M.rp_devcap2 = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    nv_rs_pci_put(p);
+    /* Root port with ATOMIC_ROUTE and no egress block sets both enabled=true and root_route=true. */
+    M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(nv_rs_pci_atomic_ops_enabled(p) && nv_rs_pci_atomic_ops_root_route(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
+    M.mock_upstream_bridge = NULL;
+    M.mock_root_port = NULL;
+    M.bridge_devcap2 = 0;
+    M.bridge_devctl2 = 0;
+    M.rp_devcap2 = 0;
+    M.rp_devctl2 = 0;
+    M.atomic_ep_devctl2 = 0;
     M.atomic_devcap2 = 0;
 
     /* Relaxed Ordering param callback & deferred restore via nv_rs_pci_ro_exit() */

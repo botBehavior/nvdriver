@@ -2929,6 +2929,8 @@ pub(crate) unsafe fn pcie_peer_atomics_allowed(_gpu_a: u32, _gpu_b: u32) -> bool
 /// when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled on an allowed PCIe pair.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn peer_atomics_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: caller upholds `nv_rs_rmapi_node_lock` (or probe-stable registry state) required by
+    // `nvlink_link_count` and `pcie_peer_atomics_allowed`.
     unsafe {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return false;
@@ -17152,7 +17154,8 @@ pub struct RmapiGpu {
     pub function: u8,
     /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
-    /// Bit 2: the PCIe AtomicOp requester is enabled on the device (`DevCtl2.ATOMIC_REQ`).
+    /// Bit 2: the PCIe AtomicOp requester/completer & switch path are enabled (`nv_rs_pci_atomic_ops_enabled`).
+    /// Bit 3: the root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` (`nv_rs_pci_atomic_ops_root_route`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -18285,6 +18288,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 node.gpus.set_pcie_root_port(gpu_id, gpu.root_port);
                 node.gpus
                     .set_atomic_requester(gpu_id, (gpu.reserved & 4) != 0);
+                node.gpus
+                    .set_atomic_root_route(gpu_id, (gpu.reserved & 8) != 0);
                 let multi_gpu_board = nv_rs_core::rmapi::gpu::is_multi_gpu_board(
                     u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),

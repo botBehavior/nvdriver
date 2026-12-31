@@ -2330,6 +2330,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
     bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci) { (void)pci; return false; }
+    bool nv_rs_pci_atomic_ops_root_route(struct nv_rs_pci *pci) { (void)pci; return false; }
     int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
         (void)pci;
         M.pci_power_get_calls++;

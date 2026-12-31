@@ -6363,9 +6363,11 @@ impl Backend for KernelUvmBackend {
             // or allowed PCIe atomics (`peer_atomics_allowed`).
             cached = false;
             let raw_prot = prot;
+            // SAFETY: the map ioctl holds `nv_rs_rmapi_node_lock`, so the RM API node and its GPU table stay in place.
             let allow_peer_atomics = unsafe {
                 rmapi_node::peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
             };
+            // SAFETY: as above.
             let allow_bar1_atomics = unsafe {
                 rmapi_node::pcie_peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
             };

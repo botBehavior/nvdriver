@@ -17064,7 +17064,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .slot = desc->slot, .function = desc->function,
         .reserved = (desc->primary & 0x1)
             | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0)
-            | (desc->atomic_ops_enabled ? 0x4 : 0),
+            | (desc->atomic_ops_enabled ? 0x4 : 0)
+            | (desc->atomic_ops_root_route ? 0x8 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -17377,6 +17378,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
     struct pci_dev *port = pci_upstream_bridge(pdev);
     struct nv_rs_pci *pci = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
     bool atomic_ops_enabled = pci ? nv_rs_pci_atomic_ops_enabled(pci) : false;
+    bool atomic_ops_root_route = pci ? nv_rs_pci_atomic_ops_root_route(pci) : false;
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
         .domain = pci_domain_nr(pdev->bus),
@@ -17399,6 +17401,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
         .atomic_ops_enabled = atomic_ops_enabled,
+        .atomic_ops_root_route = atomic_ops_root_route,
         .ports = {
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
