@@ -6353,17 +6353,24 @@ impl Backend for KernelUvmBackend {
             Ok(kind) => kind,
             Err(st) => return Ok(st),
         };
+        let mut bar1_peer_prot = prot;
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
             // even if the caller passes `caching_type=2` (`ForceCached`).
-            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`)
-            // and when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled for this pair;
-            // downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) otherwise.
+            // Route-aware atomics: BAR1-routed mappings (`map_peer_bar1`) only allow `ReadWriteAtomic`
+            // when the PCIe pair itself permits PCIe P2P atomics (`pcie_peer_atomics_allowed`),
+            // whereas peer-aperture mappings (`map_external_vram_segment`) allow reciprocal NVLink
+            // or allowed PCIe atomics (`peer_atomics_allowed`).
             cached = false;
-            let allow_atomics = unsafe {
+            let raw_prot = prot;
+            let allow_peer_atomics = unsafe {
                 rmapi_node::peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
             };
-            prot = mmu_v2::peer_protection(prot, allow_atomics);
+            let allow_bar1_atomics = unsafe {
+                rmapi_node::pcie_peer_atomics_allowed(tree.gpu_id, mem_gpu_id)
+            };
+            prot = mmu_v2::peer_protection(raw_prot, allow_peer_atomics);
+            bar1_peer_prot = mmu_v2::peer_protection(raw_prot, allow_bar1_atomics);
         }
         self.last_map_cached_sysmem = cached && !is_video;
         if is_video {
@@ -6444,7 +6451,14 @@ impl Backend for KernelUvmBackend {
                                 seg_phys,
                                 seg_len,
                             ) {
-                                match map_peer_bar1(tree, base + cur, bus, seg_len, prot, kind) {
+                                match map_peer_bar1(
+                                    tree,
+                                    base + cur,
+                                    bus,
+                                    seg_len,
+                                    bar1_peer_prot,
+                                    kind,
+                                ) {
                                     Ok(()) => {
                                         mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                         return Ok(());

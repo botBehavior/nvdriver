@@ -197,9 +197,6 @@ MOCK_HEADERS: dict[str, str] = {
         #define PCI_EXP_LNKSTA 0x12
         #define PCI_EXP_LNKCAP 0x0c
         #define PCI_EXP_DEVCTL 0x08
-        #define PCI_EXP_DEVCTL2 0x28
-        #define PCI_EXP_DEVCTL2_ATOMIC_REQ 0x0040u
-        #define PCIBIOS_SUCCESSFUL 0
         #define PCI_EXP_LNKSTA_CLS 0x000fu
         #define PCI_EXP_LNKSTA_NLW 0x03f0u
         #define PCI_EXP_LNKSTA_NLW_SHIFT 4
@@ -2332,6 +2329,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar) { (void)pdev; return (int)bar; }
     bool nv_rs_pci_resizable_bar_enabled(void) { return false; }
     u32 nv_rs_pci_relaxed_ordering_mode(void) { return 0; }
+    bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *pci) { (void)pci; return false; }
     int nv_rs_pci_power_get(struct nv_rs_pci *pci) {
         (void)pci;
         M.pci_power_get_calls++;

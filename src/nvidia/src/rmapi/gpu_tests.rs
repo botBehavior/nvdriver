@@ -3405,6 +3405,29 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     node.gpus.set_translating_iommu(gpu1_id, true);
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
     node.gpus.set_translating_iommu(gpu1_id, false);
+    // An errata-guarded Intel root-port pair (#5181) must also keep PCIe atomics denied.
+    node.gpus.set_pcie_root_port(
+        gpu0_id,
+        crate::rmapi::gpu::PciePort {
+            vendor: 0x8086,
+            device: 0x2f02,
+            bdf: 0x0000_0008,
+        },
+    );
+    node.gpus.set_pcie_root_port(
+        gpu1_id,
+        crate::rmapi::gpu::PciePort {
+            vendor: 0x8086,
+            device: 0x2f04,
+            bdf: 0x0000_0010,
+        },
+    );
+    assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
+    node.gpus
+        .set_pcie_root_port(gpu0_id, crate::rmapi::gpu::PciePort::ABSENT);
+    node.gpus
+        .set_pcie_root_port(gpu1_id, crate::rmapi::gpu::PciePort::ABSENT);
+    assert!(node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
     node.gpus.facts_mut(gpu1_id).unwrap().boot0 = 0x1170_00a2; // GM107 lacks P2P mailbox
     assert!(!node.gpus.pcie_p2p_atomics_allowed_pair(gpu0_id, gpu1_id));
 }
@@ -3704,8 +3727,14 @@ fn intel_root_port_erratum_controls_pcie_p2p_caps() {
     check(&node.gpus, [ids[0], ids[1]], 0, 3);
     check(&node.gpus, [ids[1], ids[2]], 0x47, 0);
 
-    // The atomics override still works within the switch, and cannot bypass the erratum.
+    // The atomics override requires AtomicOp support on both peers, still works within the
+    // switch, and cannot bypass the erratum.
     node.gpus.force_p2p = FORCE_P2P_DEFAULT | FORCE_P2P_ATOMICS_BIT;
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    check(&node.gpus, [ids[1], ids[2]], 0x47, 0);
+    for id in ids {
+        node.gpus.set_atomic_requester(id, true);
+    }
     check(&node.gpus, [ids[0], ids[1]], 0, 3);
     check(&node.gpus, [ids[1], ids[2]], 0x57, 0);
 

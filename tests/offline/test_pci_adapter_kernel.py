@@ -414,6 +414,7 @@ MOCK_PCI_H = """\
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x0020
+#define PCI_EXP_DEVCAP2 0x24
 #define PCI_EXP_DEVCAP2_ATOMIC_COMP32 0x00000080u
 #define PCI_EXP_DEVCAP2_ATOMIC_COMP64 0x00000100u
 #define PCI_PM_CTRL 0x04
@@ -518,6 +519,7 @@ int pci_read_config_word(const struct pci_dev *p, int where, u16 *val);
 int pci_write_config_word(struct pci_dev *p, int where, u16 val);
 int pci_read_config_dword(const struct pci_dev *p, int where, u32 *val);
 int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val);
+int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val);
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set);
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear);
 int pci_save_state(struct pci_dev *p);
@@ -603,6 +605,7 @@ static struct {
     int ro_clear_fail_count;
     int atomic_ops_ret;
     int atomic_ops_calls;
+    u32 atomic_devcap2;
     int pm_rt_enabled;
     int pm_rt_resume_get_ret;
     int pm_rt_resume_get_calls;
@@ -853,6 +856,11 @@ int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val) {
     if (pos == PCI_EXP_DEVSTA) { *val = p->pcie_devsta; return 0; }
     return -EINVAL;
 }
+int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val) {
+    (void)p;
+    if (pos == PCI_EXP_DEVCAP2) { *val = M.atomic_devcap2; return PCIBIOS_SUCCESSFUL; }
+    return -EINVAL;
+}
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
     if (pos == PCI_EXP_DEVCTL) { p->pcie_devctl |= set; return 0; }
     return -EINVAL;
@@ -1028,13 +1036,29 @@ static void test_bar_index_open_and_ro(void)
     assert(nv_rs_pci_open(&pdev, &p) == -ENOMEM && pdev.refcount == 1);
     M.fail_iomap = false;
 
-    /* A refused AtomicOp requester enable is not fatal: the open still succeeds. */
+    /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
+     * false even when endpoint DEVCAP2 advertises 32/64-bit completer support. */
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
     M.atomic_ops_ret = -EOPNOTSUPP;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(M.atomic_ops_calls == 1);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
+    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0. */
     M.atomic_ops_ret = 0;
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* Both rc=0 and endpoint 32/64-bit completer bits enable nv_rs_pci_atomic_ops_enabled. */
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    M.atomic_devcap2 = 0;
 
     /* Relaxed Ordering param callback & deferred restore via nv_rs_pci_ro_exit() */
     struct kernel_param kp = {

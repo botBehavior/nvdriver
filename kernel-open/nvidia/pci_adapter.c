@@ -285,6 +285,7 @@ struct nv_rs_pci {
     bool relaxed_ordering_changed;
     bool relaxed_ordering_was_enabled;
     bool relaxed_ordering_active;
+    bool atomic_ops_enabled;
     struct nv_rs_ro_pending *ro_pending_slot;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct list_head live_node;
@@ -629,10 +630,15 @@ bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p)
 {
     return p != NULL && p->relaxed_ordering_active;
 }
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *p)
+{
+    return p != NULL && p->atomic_ops_enabled;
+}
 #else
 static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
 bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p) { (void)p; return false; }
+bool nv_rs_pci_atomic_ops_enabled(struct nv_rs_pci *p) { (void)p; return false; }
 void nv_rs_pci_ro_exit(void) {}
 #endif
 
@@ -1689,19 +1695,26 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     nv_rs_pci_configure_relaxed_ordering(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     /* Opt-in PCIe AtomicOp requester (stock divergence SD-4994; runs on every PCIe open,
-     * not only with force_p2p=0x211). A refusal (no routing or
-     * completer support upstream) is not fatal; the device's AtomicOpReq stays clear and
-     * rmapi_node.c keeps peer atomics off for it. */
+     * not only with force_p2p=0x211). Require both a successful pci_enable_atomic_ops_to_root()
+     * (upstream routing + root completer) and endpoint 32/64-bit AtomicOp completer support in
+     * PCI_EXP_DEVCAP2. A refusal is not fatal; p->atomic_ops_enabled stays false (even if
+     * firmware left DevCtl2.ATOMIC_REQ set) and rmapi_node.c keeps peer atomics off. */
     if (pci_is_pcie(pdev)) {
-        int atomic_rc = pci_enable_atomic_ops_to_root(
-            pdev, PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64);
-        if (atomic_rc == 0) {
+        const u32 want_comp = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+        int atomic_rc = pci_enable_atomic_ops_to_root(pdev, want_comp);
+        u32 devcap2 = 0;
+        bool ep_comp_ok =
+            pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2) == PCIBIOS_SUCCESSFUL &&
+            (devcap2 & want_comp) == want_comp;
+
+        p->atomic_ops_enabled = (atomic_rc == 0) && ep_comp_ok;
+        if (p->atomic_ops_enabled) {
             dev_info(&pdev->dev,
                      "nvidia_rs: PCIe AtomicOp requester enabled (32/64-bit to root)\n");
         } else {
             dev_info(&pdev->dev,
-                     "nvidia_rs: PCIe AtomicOp requester not enabled (%d); peer atomics stay off\n",
-                     atomic_rc);
+                     "nvidia_rs: PCIe AtomicOp peer support not enabled (rc=%d ep_comp=%u); peer atomics stay off\n",
+                     atomic_rc, ep_comp_ok ? 1U : 0U);
         }
     }
 #endif

@@ -9429,23 +9429,6 @@ bool nv_rs_dev_has_translating_iommu(struct device *dev)
 #endif
 }
 
-/* Whether the PCIe AtomicOp requester is enabled (DevCtl2.ATOMIC_REQ) on the device as it is
- * now. nv_rs_pci_open enables it before the GPU is added, so this is the per-device result.
- * A non-PCI device (the platform GPU) has no such requester. */
-static bool nv_rs_dev_atomic_requester_enabled(struct device *dev)
-{
-    struct pci_dev *pdev;
-    u16 devctl2 = 0;
-
-    if (!dev_is_pci(dev))
-        return false;
-    pdev = to_pci_dev(dev);
-    if (!pci_is_pcie(pdev) ||
-        pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &devctl2) != PCIBIOS_SUCCESSFUL)
-        return false;
-    return (devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) != 0;
-}
-
 #ifndef NV_RS_PCI_TEST_EDU
 /* Registers CPU-mappable KMS fallback system pages under `(client, device, handle)` as a
  * real page-backed `0x0071` (`Backing::UserPages`) RM allocation.
@@ -17081,7 +17064,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .slot = desc->slot, .function = desc->function,
         .reserved = (desc->primary & 0x1)
             | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0)
-            | (nv_rs_dev_atomic_requester_enabled(desc->dev) ? 0x4 : 0),
+            | (desc->atomic_ops_enabled ? 0x4 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -17392,6 +17375,8 @@ static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
     struct pci_dev *port = pci_upstream_bridge(pdev);
+    struct nv_rs_pci *pci = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
+    bool atomic_ops_enabled = pci ? nv_rs_pci_atomic_ops_enabled(pci) : false;
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
         .domain = pci_domain_nr(pdev->bus),
@@ -17413,6 +17398,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .atomic_ops_enabled = atomic_ops_enabled,
         .ports = {
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
@@ -17420,6 +17406,8 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .root_port = nv_rs_rmapi_pcie_port(pcie_find_root_port(port)),
         .owner = owner,
     };
+    if (pci)
+        nv_rs_pci_put(pci);
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
 }
 
