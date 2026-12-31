@@ -113,6 +113,7 @@ struct nv_rs_kms_device {
     bool removing;
     bool dp_manual_enabled;
     bool dp_uhbr_capable;
+    u32 dp_dpy_mask;
     u32 edp_dpy_mask;
     struct {
         u32 core_channel_class;
@@ -121,7 +122,10 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
-    struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
+    u32 conn_probe_active;
+    u32 dp_unclassified_mask;
+    int hotplug_dpy_mask;
+    struct mutex conn_probe_lock, dp_manual_latch_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
     u32 dsc_teardown_sink_mask;
@@ -1873,26 +1877,54 @@ int c_test_main(void) {
     assert(log_n == 1U);
 
     /* 26b. kms_latch_dp_manual_mode_uhbr_gated: non-UHBR GPUs ignore unpublished observations;
-     * UHBR GPUs refuse while an observation is unpublished and latch once published/retired. */
+     * UHBR GPUs refuse during in-flight probes or unpublished DP observations, ignore unpublished
+     * non-DP (HDMI/DVI) bits outside dp_dpy_mask, and never acquire conn_probe_lock. */
     reset_mock();
     reset_dev_masks(&dev);
     dev.dp_uhbr_capable = false;
     dev.dp_sink_gen[1] = 1U;
     dev.dp_sink_pub_gen[1] = 0U;
+    dev.conn_probe_active = 1U;
     assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
     assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
+    dev.conn_probe_active = 0U;
 
     reset_mock();
     reset_dev_masks(&dev);
     dp14_dsc_on_uhbr = true;
     dev.dp_uhbr_capable = true;
+    dev.dp_dpy_mask = (1U << 1);
+    dev.conn_probe_active = 1U;
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
+    dev.conn_probe_active = 0U;
     dev.dp_sink_gen[1] = 1U;
     dev.dp_sink_pub_gen[1] = 0U;
     assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.dp_sink_pub_gen[1] = 1U;
+    /* Queued DP plug IRQ (hotplug_dpy_mask) blocks latch; non-DP plug IRQ does not. */
+    dev.hotplug_dpy_mask = (int)(1U << 1);
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
+    dev.hotplug_dpy_mask = (int)(1U << 2);
+    /* Unpublished non-DP output (bit 2 outside dp_dpy_mask) must not block DP latch. */
+    dev.dp_sink_gen[2] = 1U;
+    dev.dp_sink_pub_gen[2] = 0U;
+    /* Truncated unclassified output (bit 3 in dp_unclassified_mask) with unpublished obs blocks. */
+    dev.dp_unclassified_mask = (1U << 3);
+    dev.dp_sink_gen[3] = 1U;
+    dev.dp_sink_pub_gen[3] = 0U;
+    assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
+    dev.dp_unclassified_mask = 0U;
+    /* Holding conn_probe_lock proves the latch never takes conn_probe_lock under dp_aux_lock. */
+    mutex_lock(&dev.conn_probe_lock);
     assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
+    mutex_unlock(&dev.conn_probe_lock);
     assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
+    dev.hotplug_dpy_mask = 0;
+    dev.dp_dpy_mask = 0U;
     dp14_dsc_on_uhbr = false;
 
     /* 21. Direct Rust FFI edge-case coverage for nv_rs_modeset_calc_dp_sst_watermark(). */
@@ -2606,6 +2638,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc_locked("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
             extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
@@ -2682,22 +2715,33 @@ fn main() {{
             )
             self._run_probe(probe, "dp14_dsc_link_training", cwd=tmp)
 
-    def test_uhbr_manual_latch_rechecks_gate_under_conn_probe_lock(self):
+    def test_uhbr_manual_latch_rechecks_gate_under_dp_sink_lock(self):
         source = MODESET_SOURCE.read_text()
         latch = extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated(")
-        lock = latch.index("mutex_lock(&dev->conn_probe_lock);")
+        self.assertNotIn("conn_probe_lock", latch)
+        outer_lock = latch.index("mutex_lock(&dev->dp_manual_latch_lock);")
         uhbr_cap = latch.index("dev->dp_uhbr_capable")
-        gate = latch.index("kms_dp_uhbr_blocks_manual_dsc(dev)")
-        latch_call = latch.index("kms_enable_dp_manual_mode_gsp(dev)")
+        lock = latch.index("mutex_lock(&nv_rs_dp_sink_lock);")
+        gate = latch.index("kms_dp_uhbr_blocks_manual_dsc_locked(dev)")
         pending = latch.index("kms_dp_sink_obs_pending_locked(dev)")
-        self.assertLess(lock, uhbr_cap)
-        self.assertLess(uhbr_cap, gate)
+        unlock = latch.index("mutex_unlock(&nv_rs_dp_sink_lock);")
+        latch_call = latch.index("kms_enable_dp_manual_mode_gsp(dev)")
+        self.assertLess(outer_lock, uhbr_cap)
+        self.assertLess(uhbr_cap, lock)
+        self.assertLess(lock, gate)
         self.assertLess(gate, pending)
-        self.assertLess(pending, latch_call)
-        self.assertIn("mutex_unlock(&dev->conn_probe_lock);", latch[latch_call:])
+        self.assertLess(pending, unlock)
+        self.assertLess(unlock, latch_call)
+        self.assertIn("mutex_unlock(&dev->dp_manual_latch_lock);", latch[latch_call:])
         self.assertIn("dev->dp_sink_pub_gen[idx] = gen;", source)
+        bump = extract_function(source, "static u32 kms_dp_sink_bump_obs_locked(")
+        self.assertIn("mutex_lock(&dev->dp_manual_latch_lock);", bump)
+        self.assertIn("mutex_lock(&nv_rs_dp_sink_lock);", bump)
+        store = extract_function(source, "static bool kms_dp_sink_store_checked(")
+        self.assertIn("mutex_lock(&dev->dp_manual_latch_lock);", store)
         query = extract_function(source, "static int kms_query_connectors(")
-        self.assertIn("dev->dp_sink_pub_gen[bit] = sink_obs_gen[bit];", query)
+        self.assertIn("dev->conn_probe_active++;", query)
+        self.assertIn("dev->conn_probe_active--;", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -3184,7 +3228,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
+    int scanout_bind_lock, dp_manual_latch_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -3527,7 +3571,10 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
+    u32 conn_probe_active;
+    u32 dp_unclassified_mask;
     pthread_mutex_t conn_probe_lock;
+    pthread_mutex_t dp_manual_latch_lock;
     pthread_mutex_t commit_lock;
     struct {{
         bool hw_active;
@@ -3537,6 +3584,7 @@ struct nv_rs_kms_device {{
 }};
 
 static pthread_mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t nv_rs_dp_sink_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t *tracked_probe_lock = NULL;
 static pthread_mutex_t bar_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t bar_cv = PTHREAD_COND_INITIALIZER;
@@ -3675,6 +3723,7 @@ int main(void) {{
 
     memset(&dev, 0, sizeof(dev));
     pthread_mutex_init(&dev.conn_probe_lock, NULL);
+    pthread_mutex_init(&dev.dp_manual_latch_lock, NULL);
     pthread_mutex_init(&dev.commit_lock, NULL);
     dev.h_client = 0xc1d00000U;
     dev.rm_disp_ready = true;
@@ -3951,7 +4000,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
+    mutex_t scanout_bind_lock, dp_manual_latch_lock, commit_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head bar1_put_link;
@@ -5748,6 +5797,7 @@ int main(void) {{
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
+            extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc_locked("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
@@ -5813,7 +5863,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
-    struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct mutex conn_probe_lock, dp_manual_latch_lock, dp_aux_lock[32];
 }};
 
 static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,

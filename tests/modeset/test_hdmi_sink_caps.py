@@ -119,7 +119,7 @@ struct nv_rs_kms_device {
     u32 dp_sink_gen[32];
     u32 hdmi_sink_gen[32];
     u32 dp_sink_pub_gen[32];
-    struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct mutex conn_probe_lock, dp_manual_latch_lock, dp_aux_lock[32];
 };
 
 static u32 fail_logs;
@@ -851,7 +851,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32], hdmi_sink_gen[32], dp_sink_pub_gen[32];
-    struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct mutex conn_probe_lock, dp_manual_latch_lock, dp_aux_lock[32];
 };
 
 static u32 fail_logs;
