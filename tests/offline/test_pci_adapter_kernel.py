@@ -612,6 +612,7 @@ static struct {
     int atomic_ops_ret;
     int atomic_ops_calls;
     int atomic_clear_calls;
+    int atomic_clear_fail_count;
     u32 atomic_devcap2;
     u16 atomic_ep_devctl2;
     struct pci_dev *mock_upstream_bridge;
@@ -904,6 +905,11 @@ int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear) {
     if (pos == PCI_EXP_DEVCTL2) {
         M.atomic_clear_calls++;
+        if (M.atomic_clear_fail_count > 0) {
+            M.atomic_clear_fail_count--;
+            return -EIO;
+        }
+        M.atomic_ep_devctl2 &= (u16)~clear;
         return 0;
     }
     if (pos == PCI_EXP_DEVCTL) {
@@ -1091,15 +1097,41 @@ static void test_bar_index_open_and_ro(void)
     nv_rs_force_p2p = 0x211;
 
     /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
-     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit,
-     * and the refusal clears DevCtl2.ATOMIC_REQ. */
+     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit.
+     * The refusal clears DevCtl2.ATOMIC_REQ and leaves unrelated bits (0x0400) untouched. */
     M.atomic_ops_ret = -EOPNOTSUPP;
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(M.atomic_ops_calls == 1);
     assert(M.atomic_clear_calls == 1);
+    assert(M.atomic_ep_devctl2 == 0x0400u);
     assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
+    /* A transient clear failure is retried; the read-back then confirms ATOMIC_REQ is clear. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
+    M.atomic_clear_fail_count = 1;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_clear_calls == 2);
+    assert(M.atomic_clear_fail_count == 0);
+    assert(M.atomic_ep_devctl2 == 0x0400u);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* If every bounded clear attempt fails, the open still succeeds, ATOMIC_REQ stays set
+     * (reported by dev_warn), and nv_rs_pci_atomic_ops_enabled stays false. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
+    M.atomic_clear_fail_count = 100;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_clear_calls == 3);
+    assert(M.atomic_ep_devctl2 == (PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u));
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    M.atomic_clear_fail_count = 0;
     /* rc=0 without ATOMIC_REQ set in read-back DEVCTL2 keeps atomic_ops_enabled false. */
     M.atomic_ops_ret = 0;
     M.atomic_ep_devctl2 = 0;
@@ -1107,15 +1139,18 @@ static void test_bar_index_open_and_ro(void)
     assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
-    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0. */
+    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0,
+     * and its ATOMIC_REQ is cleared. */
     M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(!nv_rs_pci_atomic_ops_enabled(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);
     /* Both rc=0 and endpoint 32/64-bit completer bits enable nv_rs_pci_atomic_ops_enabled.
-     * Verify root-port ATOMIC_ROUTE and bridge/root-port ATOMIC_EGRESS_BLOCK gating. */
+     * Verify root-port ATOMIC_ROUTE and bridge/root-port ATOMIC_EGRESS_BLOCK gating. Each case
+     * starts with ATOMIC_REQ set on the endpoint, since a refused case clears it. */
     struct pci_dev sw_port, rp_dev;
     struct pci_bus sw_bus, rp_bus;
     init_pdev(&sw_port, &sw_bus, true);
@@ -1124,26 +1159,33 @@ static void test_bar_index_open_and_ro(void)
     M.mock_root_port = &rp_dev;
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
     /* Bridge blocking egress disables both enabled and root_route. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.bridge_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
     M.bridge_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
     M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
     M.rp_devctl2 = 0;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
     nv_rs_pci_put(p);
     /* Root port blocking egress also disables both enabled and root_route. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.bridge_devctl2 = 0;
     M.rp_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
     nv_rs_pci_put(p);
     /* Root port without ATOMIC_ROUTE keeps enabled=true (same-switch) but root_route=false. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.rp_devctl2 = 0;
     M.rp_devcap2 = 0;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) != 0);
     nv_rs_pci_put(p);
     /* Root port with ATOMIC_ROUTE and no egress block sets both enabled=true and root_route=true. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
     M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(nv_rs_pci_atomic_ops_enabled(p) && nv_rs_pci_atomic_ops_root_route(p));
@@ -1157,6 +1199,7 @@ static void test_bar_index_open_and_ro(void)
     M.rp_devctl2 = 0;
     M.atomic_ep_devctl2 = 0;
     M.atomic_devcap2 = 0;
+    M.atomic_clear_fail_count = 0;
 
     /* Relaxed Ordering param callback & deferred restore via nv_rs_pci_ro_exit() */
     struct kernel_param kp = {

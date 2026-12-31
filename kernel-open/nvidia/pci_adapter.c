@@ -1770,8 +1770,25 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 
         p->atomic_ops_enabled = (atomic_rc == 0) && ep_req_ok && ep_comp_ok && path_ok;
         p->atomic_ops_root_route = p->atomic_ops_enabled && rp_route;
-        if (!p->atomic_ops_enabled)
-            pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_ATOMIC_REQ);
+        if (!p->atomic_ops_enabled) {
+            /* Stop the endpoint from emitting AtomicOp requests. The clear can fail transiently,
+             * so retry a bounded number of times and confirm each attempt with a read-back. */
+            bool req_cleared = false;
+            int attempt;
+
+            for (attempt = 0; attempt < 3 && !req_cleared; attempt++) {
+                u16 req_now = 0;
+
+                pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_ATOMIC_REQ);
+                req_cleared =
+                    pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &req_now) == PCIBIOS_SUCCESSFUL &&
+                    req_now != U16_MAX &&
+                    (req_now & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0;
+            }
+            if (!req_cleared)
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: PCIe AtomicOp requester could not be cleared; endpoint may keep sending AtomicOp requests\n");
+        }
         if (p->atomic_ops_enabled) {
             dev_info(&pdev->dev,
                      "nvidia_rs: PCIe AtomicOp requester enabled (32/64-bit to root, root_route=%u)\n",
