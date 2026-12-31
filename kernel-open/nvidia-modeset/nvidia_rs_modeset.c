@@ -5048,7 +5048,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		dev->has_physical_connectors = (count > 0);
 		mutex_lock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
-		dev->dp_unclassified_mask = supported_mask & ~seen_mask;
+		dev->dp_unclassified_mask = (supported_mask & ~seen_mask) & connected_mask;
 		mutex_unlock(&nv_rs_dp_sink_lock);
 		WRITE_ONCE(dev->edp_dpy_mask, edp_mask);
 		dev->hdmi_dpy_mask = hdmi_mask;
@@ -7102,18 +7102,23 @@ static bool kms_set_sor_flush_mode_gsp(struct nv_rs_kms_device *dev, u32 sor,
 }
 
 /* Caller holds nv_rs_dp_sink_lock.
- * stock divergence SD-4995: opt-in dp14_dsc_on_uhbr. Only a live sink positively known to lack UHBR is
+ * stock divergence SD-4995: opt-in dp14_dsc_on_uhbr. Only a live DP/eDP sink positively known to lack UHBR is
  * ignored. A live sink whose 0x2215 read failed, and a connected sink whose capability read failed (unread),
- * may still be UHBR and keep blocking. A confirmed-disconnected port does not block. */
+ * may still be UHBR and keep blocking. A confirmed-disconnected port and confirmed non-DP outputs (HDMI/DVI/VGA
+ * outside dp_dpy_mask|dp_unclassified_mask once enumeration has classified connectors) do not block. */
 static bool kms_dp_uhbr_blocks_manual_dsc_locked(const struct nv_rs_kms_device *dev)
 {
+	u32 obs_mask;
 	u32 i;
 
 	if (!dev || !dev->dp_uhbr_capable)
 		return false;
 	if (!dp14_dsc_on_uhbr)
 		return true;
+	obs_mask = dev->dp_dpy_mask | dev->dp_unclassified_mask;
 	for (i = 0; i < 32U; i++) {
+		if (obs_mask != 0U && (obs_mask & (1U << i)) == 0U)
+			continue;
 		if (dev->dp_sink[i].unread ||
 		    (dev->dp_sink[i].state == KMS_DP_SINK_LIVE &&
 		     (!dev->dp_sink[i].uhbr_known || dev->dp_sink[i].uhbr_mask != 0U)))
@@ -8787,6 +8792,10 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);
 		if (!manual_ok) {
 			memset(out_plan, 0, sizeof(*out_plan));
+			if (allow_rm_nominal_sst) {
+				legacy_fallback = true;
+				goto try_uncomp_sst;
+			}
 			return kms_fail(false, "dpy 0x%x: RM refused manual DP mode (0x00731365)", dpy_id);
 		}
 
@@ -10456,6 +10465,55 @@ static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *dev, u32 head)
 	return READ_ONCE(hs->vblank_irq_armed);
 }
 
+/* Pre-quiesce check for a first-time UHBR manual-DP DSC commit: if a connector
+ * probe, queued DP hotplug IRQ, or unpublished DP observation is in flight and
+ * this mode exceeds nominal uncompressed DP 1.4a capacity without a usable UHBR
+ * rate on the cached sink, return true so kms_hw_commit_head() returns -EBUSY
+ * before blanking an active display. */
+static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *dev,
+					   const struct nv_rs_kms_head_commit *commit,
+					   u64 pclk_hz, bool is_10bpc)
+{
+	struct nv_rs_kms_dp_sink sink;
+	struct kms_dp_ceiling ceil;
+	u64 req_bps, nominal_uncomp_bps;
+	bool pending;
+
+	if (!dev || !commit || dev->dp_manual_enabled || !dev->dp_uhbr_capable ||
+	    !dp14_dsc_on_uhbr)
+		return false;
+	if (commit->connector_type != NV_RS_KMS_CONN_DP &&
+	    commit->connector_type != NV_RS_KMS_CONN_EDP)
+		return false;
+	mutex_lock(&nv_rs_dp_sink_lock);
+	pending = kms_dp_sink_obs_pending_locked(dev);
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	if (!pending)
+		return false;
+	kms_dp_sink_load(dev, commit->dpy_id, &sink);
+	ceil = kms_dp_ceiling(sink.state, sink.bw, sink.lanes, 0x1eU, 4U);
+	req_bps = pclk_hz * (is_10bpc ? 30ULL : 24ULL);
+	nominal_uncomp_bps = kms_dp14_uncomp_cap_mbps(ceil.bw, ceil.lanes) * 1000000ULL;
+	if (req_bps <= nominal_uncomp_bps)
+		return false;
+	if (sink.state == KMS_DP_SINK_LIVE && sink.uhbr_known && sink.uhbr_mask != 0U) {
+		u8 caps[NV0073_DP_GET_CAPS_SIZE_620];
+		u32 caps_len = 0U, dp_vers = 0U, src_uhbr_mask = 0U;
+		u32 sor = commit->sor_index < (dev->caps.max_sors ? dev->caps.max_sors : 4U)
+			? commit->sor_index : 0U;
+
+		if (kms_query_dp_caps_gsp(dev, sor, caps, &caps_len)) {
+			memcpy(&dp_vers, caps + 0x0c, sizeof(dp_vers));
+			memcpy(&src_uhbr_mask, caps + 0x10, sizeof(src_uhbr_mask));
+			if ((dp_vers & 0x4U) &&
+			    kms_dp2x_uhbr_has_rate(src_uhbr_mask & sink.uhbr_mask, ceil.lanes,
+						   div_u64(req_bps + 999999ULL, 1000000ULL)))
+				return false;
+		}
+	}
+	return true;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -10730,6 +10788,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (pre_rc != 0)
 				return pre_rc;
 		}
+		if (kms_dp_commit_pending_obs_busy(dev, commit, pclk_hz, is_10bpc))
+			return -EBUSY;
 		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
 		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {

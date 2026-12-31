@@ -1908,9 +1908,12 @@ int c_test_main(void) {
     assert(!kms_latch_dp_manual_mode_uhbr_gated(&dev));
     assert(!dev.dp_manual_enabled && !mock_dp_manual_enabled);
     dev.hotplug_dpy_mask = (int)(1U << 2);
-    /* Unpublished non-DP output (bit 2 outside dp_dpy_mask) must not block DP latch. */
+    /* Unpublished non-DP output (bit 2 outside dp_dpy_mask) must not block DP latch,
+     * nor may a stale unread flag on a confirmed non-DP output block kms_dp_uhbr_blocks_manual_dsc. */
     dev.dp_sink_gen[2] = 1U;
     dev.dp_sink_pub_gen[2] = 0U;
+    dev.dp_sink[2].unread = 1U;
+    assert(!kms_dp_uhbr_blocks_manual_dsc(&dev));
     /* Truncated unclassified output (bit 3 in dp_unclassified_mask) with unpublished obs blocks. */
     dev.dp_unclassified_mask = (1U << 3);
     dev.dp_sink_gen[3] = 1U;
@@ -1923,9 +1926,42 @@ int c_test_main(void) {
     assert(kms_latch_dp_manual_mode_uhbr_gated(&dev));
     mutex_unlock(&dev.conn_probe_lock);
     assert(dev.dp_manual_enabled && mock_dp_manual_enabled);
+    dev.dp_sink[2].unread = 0U;
     dev.hotplug_dpy_mask = 0;
     dev.dp_dpy_mask = 0U;
     dp14_dsc_on_uhbr = false;
+
+    /* 26c. Nominal-SST fallback when observation gate refuses latch during an active probe:
+     * a 1075 MHz RGB8 mode fits HBR3x4 nominal capacity (25.92 Gbps) so training must fall back
+     * to RM-managed uncompressed SST instead of failing. */
+    {
+        struct nv_rs_kms_mode_timings m_margin = {
+            .pixel_clock_khz = 1075000U,
+            .hdisplay = 3840U, .hsync_start = 3888U, .hsync_end = 3920U, .htotal = 4000U,
+            .vdisplay = 2160U, .vsync_start = 2163U, .vsync_end = 2168U, .vtotal = 2240U,
+        };
+        struct nv_rs_dp_dsc_plan margin_plan;
+
+        reset_mock();
+        reset_dev_masks(&dev);
+        dev.caps.core_channel_class = 0xc97dU;
+        dev.dp_uhbr_capable = true;
+        dp14_dsc_on_uhbr = true;
+        mock_dp_vers = 0x4U;
+        mock_uhbr_mask = 0x7U;
+        seed_dp_sink(&dev, 0x2000U);
+        dev.dp_sink[13].uhbr_known = 1U;
+        dev.dp_sink[13].uhbr_mask = 0U;
+        dev.dp_dpy_mask = 0x2000U;
+        dev.conn_probe_active = 1U;
+        memset(&margin_plan, 0, sizeof(margin_plan));
+        assert(kms_train_dp_link_gsp(&dev, 0x2000U, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                     &m_margin, 1075000000ULL, false, false, &margin_plan));
+        assert(!margin_plan.dsc_enabled && !dev.dp_manual_enabled);
+        dev.conn_probe_active = 0U;
+        dev.dp_dpy_mask = 0U;
+        dp14_dsc_on_uhbr = false;
+    }
 
     /* 21. Direct Rust FFI edge-case coverage for nv_rs_modeset_calc_dp_sst_watermark(). */
     {
@@ -2745,6 +2781,10 @@ fn main() {{
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
+        commit = extract_function(source, "static int kms_hw_commit_head(")
+        pending_busy = commit.index("kms_dp_commit_pending_obs_busy(dev, commit, pclk_hz, is_10bpc)")
+        quiesce = commit.index("kms_hw_quiesce_heads_for_enable(")
+        self.assertLess(pending_busy, quiesce)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -5009,6 +5049,11 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_sleep_mask &= ~dpy_id;
     return true;
 }}
+static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *dev,
+                                           const struct nv_rs_kms_head_commit *commit,
+                                           u64 pclk_hz, bool is_10bpc) {{
+    (void)dev; (void)commit; (void)pclk_hz; (void)is_10bpc; return false;
+}}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
                                   u32 proto, const struct nv_rs_kms_mode_timings *m, u64 pclk_hz,
                                   bool is_10bpc, bool prev_dsc, struct nv_rs_dp_dsc_plan *out_plan) {{
@@ -5857,6 +5902,8 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     u32 dp_link_down_mask;
+    u32 dp_dpy_mask;
+    u32 dp_unclassified_mask;
     int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
@@ -7909,6 +7956,11 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; retur
 static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)h; (void)hs; (void)c; }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return true; }}
+static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *d,
+                                           const struct nv_rs_kms_head_commit *c,
+                                           u64 pclk_hz, bool is_10bpc) {{
+    (void)d; (void)c; (void)pclk_hz; (void)is_10bpc; return false;
+}}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 head,
                                   u32 proto, const struct nv_rs_kms_mode_timings *m, u64 pclk_hz,
                                   bool is_10bpc, bool prev_dsc, struct nv_rs_dp_dsc_plan *out_plan) {{
