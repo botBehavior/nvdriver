@@ -611,6 +611,7 @@ static struct {
     int ro_clear_fail_count;
     int atomic_ops_ret;
     int atomic_ops_calls;
+    int atomic_clear_calls;
     u32 atomic_devcap2;
     u16 atomic_ep_devctl2;
     struct pci_dev *mock_upstream_bridge;
@@ -795,6 +796,7 @@ int pci_enable_device_mem(struct pci_dev *p) {
     return 0;
 }
 void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
+unsigned int nv_rs_force_p2p = 0x11;
 int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
     (void)p;
     assert(comp_caps == (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64));
@@ -900,6 +902,10 @@ int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
     return -EINVAL;
 }
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear) {
+    if (pos == PCI_EXP_DEVCTL2) {
+        M.atomic_clear_calls++;
+        return 0;
+    }
     if (pos == PCI_EXP_DEVCTL) {
         if (M.ro_clear_fail_count > 0) {
             M.ro_clear_fail_count--;
@@ -1070,13 +1076,27 @@ static void test_bar_index_open_and_ro(void)
     assert(nv_rs_pci_open(&pdev, &p) == -ENOMEM && pdev.refcount == 1);
     M.fail_iomap = false;
 
-    /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
-     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit. */
+    /* Default force_p2p=0x11 never touches the AtomicOp requester (no enable, no clear). */
+    nv_rs_force_p2p = 0x11;
+    M.atomic_ops_calls = 0;
+    M.atomic_clear_calls = 0;
     M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
     M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.atomic_ops_ret = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_ops_calls == 0 && M.atomic_clear_calls == 0);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    nv_rs_force_p2p = 0x211;
+
+    /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
+     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit,
+     * and the refusal clears DevCtl2.ATOMIC_REQ. */
     M.atomic_ops_ret = -EOPNOTSUPP;
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
     assert(M.atomic_ops_calls == 1);
+    assert(M.atomic_clear_calls == 1);
     assert(!nv_rs_pci_atomic_ops_enabled(p));
     nv_rs_pci_put(p);
     assert(pdev.refcount == 1);

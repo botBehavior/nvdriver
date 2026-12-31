@@ -1561,11 +1561,11 @@ MODULE_PARM_DESC(wb_highorder_pool_mb,
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
  * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
  */
-static unsigned int force_p2p = 0x11;
-module_param(force_p2p, uint, 0444);
+unsigned int nv_rs_force_p2p = 0x11;
+module_param_named(force_p2p, nv_rs_force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
-module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+module_param_named(NVreg_ForceP2P, nv_rs_force_p2p, uint, 0444);
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -18900,7 +18900,7 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_probe_cpu_info(state);
-        nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
         nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",

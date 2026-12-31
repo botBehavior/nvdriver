@@ -1706,16 +1706,19 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #ifndef PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK
 #define PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK 0x0080
 #endif
-    /* Opt-in PCIe AtomicOp requester (stock divergence SD-4994; runs on every PCIe open,
-     * not only with force_p2p=0x211). Require successful pci_enable_atomic_ops_to_root()
-     * (upstream routing + root completer), read-back confirmation of DevCtl2.ATOMIC_REQ
-     * (since pci_enable_atomic_ops_to_root ignores write failure), endpoint 32/64-bit
+#define NV_RS_FORCE_P2P_ATOMICS_BIT 0x200u
+    /* Opt-in PCIe AtomicOp requester (stock divergence SD-4994; runs only with
+     * force_p2p=0x211, the FORCE_P2P_ATOMICS_BIT opt-in). Require successful
+     * pci_enable_atomic_ops_to_root() (upstream routing + root completer), read-back
+     * confirmation of DevCtl2.ATOMIC_REQ (since pci_enable_atomic_ops_to_root ignores
+     * write failure), endpoint 32/64-bit
      * AtomicOp completer support in PCI_EXP_DEVCAP2, AtomicOp routing without egress
      * blocking on every intervening bridge, and no AtomicOp egress block on the root port;
      * also record whether the root port itself advertises PCI_EXP_DEVCAP2_ATOMIC_ROUTE for
-     * cross-root-port P2P pairs. A refusal is not fatal; p->atomic_ops_enabled stays false
-     * even if firmware left DevCtl2.ATOMIC_REQ set. */
-    if (pci_is_pcie(pdev)) {
+     * cross-root-port P2P pairs. A refusal is not fatal: p->atomic_ops_enabled stays false
+     * and DevCtl2.ATOMIC_REQ is cleared so the endpoint stops emitting AtomicOp requests. */
+    extern unsigned int nv_rs_force_p2p;
+    if (pci_is_pcie(pdev) && (nv_rs_force_p2p & NV_RS_FORCE_P2P_ATOMICS_BIT)) {
         const u32 want_comp = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
         int atomic_rc = pci_enable_atomic_ops_to_root(pdev, want_comp);
         u32 devcap2 = 0;
@@ -1767,6 +1770,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 
         p->atomic_ops_enabled = (atomic_rc == 0) && ep_req_ok && ep_comp_ok && path_ok;
         p->atomic_ops_root_route = p->atomic_ops_enabled && rp_route;
+        if (!p->atomic_ops_enabled)
+            pcie_capability_clear_word(pdev, PCI_EXP_DEVCTL2, PCI_EXP_DEVCTL2_ATOMIC_REQ);
         if (p->atomic_ops_enabled) {
             dev_info(&pdev->dev,
                      "nvidia_rs: PCIe AtomicOp requester enabled (32/64-bit to root, root_route=%u)\n",
