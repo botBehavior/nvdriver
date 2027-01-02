@@ -68,6 +68,16 @@ static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define atomic_read(p) (*(p))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
+#ifndef READ_ONCE
+#define READ_ONCE(x) (x)
+#endif
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, v) ((x) = (v))
+#endif
+#ifndef NV_RS_KMS_CONN_DP
+#define NV_RS_KMS_CONN_DP 1U
+#define NV_RS_KMS_CONN_EDP 3U
+#endif
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
@@ -118,6 +128,7 @@ struct nv_rs_kms_device {
     struct {
         u32 core_channel_class;
         u32 rm_abi_flags;
+        u32 max_sors;
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
@@ -149,6 +160,12 @@ static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u3
     return true;
 }
 
+struct nv_rs_kms_head_commit {
+    u32 dpy_id;
+    u32 connector_type;
+    u32 sor_index;
+};
+
 struct rm_event {
     u32 h_object;
     u32 cmd;
@@ -168,6 +185,7 @@ static u32 sleep_calls, last_sleep_ms;
 static bool mock_caps_620_ok = true;
 static bool mock_caps_580_ok = true;
 static u32  mock_max_link_rate = 4; /* HBR3 */
+static u32  mock_sor_link_rate[4];  /* 0 = use mock_max_link_rate */
 static u32  mock_dp_vers = 0x3;     /* DP 1.2 + DP 1.4 */
 static u32  mock_uhbr_mask = 0;
 static bool mock_fec_supported = true;
@@ -229,6 +247,7 @@ static void reset_mock(void) {
     mock_caps_620_ok = true;
     mock_caps_580_ok = true;
     mock_max_link_rate = 4;
+    memset(mock_sor_link_rate, 0, sizeof(mock_sor_link_rate));
     mock_dp_vers = 0x3;
     mock_uhbr_mask = 0;
     mock_fec_supported = true;
@@ -309,7 +328,11 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
             return 0x2cU;
         u32 dsc_off = (size >= 64U) ? 0x24U : 0x20U;
         u32 fmt = 0x3U, lbuf = 5U, rbuf = 6U, prec = 1U, slices = 4U, ldepth = 13U;
-        memcpy(p + 0x08, &mock_max_link_rate, 4);
+        u32 sor_idx = 0U, cap_rate;
+        memcpy(&sor_idx, p + 0x04, sizeof(sor_idx));
+        cap_rate = (sor_idx < 4U && mock_sor_link_rate[sor_idx] != 0U)
+            ? mock_sor_link_rate[sor_idx] : mock_max_link_rate;
+        memcpy(p + 0x08, &cap_rate, 4);
         memcpy(p + 0x0c, &mock_dp_vers, 4);
         memcpy(p + 0x10, &mock_uhbr_mask, 4);
         p[0x19] = mock_fec_supported ? 1U : 0U;
@@ -1963,6 +1986,45 @@ int c_test_main(void) {
         dp14_dsc_on_uhbr = false;
     }
 
+    /* 26d. Pre-quiesce pending-observation check uses the lowest reported link rate across
+     * eligible SORs: with an HBR3 sink, one HBR2 SOR, and a pending observation, a 1 GHz RGB8
+     * mode (24 Gbps > 17.28 Gbps HBR2x4, < 25.92 Gbps HBR3x4) must return busy before quiesce,
+     * while 4K60 RGB8 (12.8 Gbps <= 17.28 Gbps) keeps the nominal-SST exemption. */
+    {
+        struct nv_rs_kms_head_commit c = {
+            .dpy_id = 0x2000U,
+            .connector_type = NV_RS_KMS_CONN_DP,
+            .sor_index = 0U,
+        };
+
+        reset_mock();
+        reset_dev_masks(&dev);
+        dev.caps.max_sors = 4U;
+        dev.dp_uhbr_capable = true;
+        dp14_dsc_on_uhbr = true;
+        mock_dp_vers = 0x4U;
+        mock_uhbr_mask = 0x7U;
+        seed_dp_sink(&dev, 0x2000U); /* HBR3 x4 sink */
+        dev.dp_sink[13].uhbr_known = 1U;
+        dev.dp_sink[13].uhbr_mask = 0U;
+        dev.dp_dpy_mask = 0x2000U;
+        dev.conn_probe_active = 1U;
+
+        /* All SORs HBR3: 1 GHz RGB8 fits HBR3x4 nominal SST -> not busy. */
+        assert(!kms_dp_commit_pending_obs_busy(&dev, &c, 1000000000ULL, false));
+
+        /* SOR 1 reports HBR2: assigned SOR is unknown pre-quiesce, so 1 GHz RGB8 must return busy,
+         * while 4K60 RGB8 (12.8 Gbps) still fits HBR2x4 nominal SST and stays exempt. */
+        mock_sor_link_rate[1] = 3U; /* HBR2 */
+        assert(kms_dp_commit_pending_obs_busy(&dev, &c, 1000000000ULL, false));
+        assert(!kms_dp_commit_pending_obs_busy(&dev, &c, 533250000ULL, false));
+
+        dev.conn_probe_active = 0U;
+        assert(!kms_dp_commit_pending_obs_busy(&dev, &c, 1000000000ULL, false));
+        dev.dp_dpy_mask = 0U;
+        dp14_dsc_on_uhbr = false;
+    }
+
     /* 21. Direct Rust FFI edge-case coverage for nv_rs_modeset_calc_dp_sst_watermark(). */
     {
         u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
@@ -2677,6 +2739,10 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc_locked("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
+            extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
+            extract_function(source, "static bool kms_dp_obs_pending_now("),
+            extract_function(source, "static bool kms_dp_mode_needs_manual_latch_precheck("),
+            extract_function(source, "static bool kms_dp_commit_pending_obs_busy("),
             extract_function(source, "static bool kms_latch_dp_manual_mode_uhbr_gated("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
@@ -2778,6 +2844,7 @@ fn main() {{
         query = extract_function(source, "static int kms_query_connectors(")
         self.assertIn("dev->conn_probe_active++;", query)
         self.assertIn("dev->conn_probe_active--;", query)
+        self.assertIn("dev->dp_unclassified_mask = supported_mask & ~classified_mask;", query)
         train = extract_function(source, "static bool kms_train_dp_link_locked(")
         self.assertIn("manual_ok = kms_latch_dp_manual_mode_uhbr_gated(dev);", train)
         self.assertNotIn("manual_ok = kms_enable_dp_manual_mode_gsp(dev);", train)
@@ -2785,6 +2852,16 @@ fn main() {{
         pending_busy = commit.index("kms_dp_commit_pending_obs_busy(dev, commit, pclk_hz, is_10bpc)")
         quiesce = commit.index("kms_hw_quiesce_heads_for_enable(")
         self.assertLess(pending_busy, quiesce)
+        wait_fn = extract_function(source, "static int kms_wait_dp_obs_ready(")
+        self.assertNotIn("commit_lock", wait_fn)
+        self.assertNotIn("conn_probe_lock", wait_fn)
+        self.assertNotIn("dp_aux_lock", wait_fn)
+        self.assertIn("return -EBUSY;", wait_fn)
+        drm_source = DRM_SOURCE.read_text()
+        drm_commit = extract_function(drm_source, "static int nv_rs_drm_atomic_commit(")
+        wait_call = drm_commit.index("nv_rs_atomic_wait_dp_obs_ready(nv_dev, state, nonblock);")
+        helper_commit = drm_commit.index("drm_atomic_helper_commit(dev, state, nonblock);")
+        self.assertLess(wait_call, helper_commit)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -6122,11 +6199,13 @@ int main(void) {{
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
     memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
 
-    /* 1d. A connected sink whose capability read failed (FAKE, unread=1) may be UHBR, so it still blocks. */
+    /* 1d. A connected DP sink whose capability read failed (FAKE, unread=1) may be UHBR, so it still blocks. */
+    dev.dp_dpy_mask = 0x2002U;
     dev.dp_sink[1].state = KMS_DP_SINK_FAKE;
     dev.dp_sink[1].unread = 1U;
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_4k120, 0U) == -EINVAL);
     memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+    dev.dp_dpy_mask = 0U;
 
     /* 1e. A confirmed-disconnected port (FAKE, unread=0) does not block. */
     dev.dp_sink[1].state = KMS_DP_SINK_FAKE;
