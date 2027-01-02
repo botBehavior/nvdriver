@@ -133,6 +133,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
+    u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
     int hotplug_dpy_mask;
@@ -2740,6 +2741,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
             extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
+            extract_function(source, "static void kms_dp_obs_snapshot("),
             extract_function(source, "static bool kms_dp_obs_pending_now("),
             extract_function(source, "static bool kms_dp_mode_needs_manual_latch_precheck("),
             extract_function(source, "static bool kms_dp_commit_pending_obs_busy("),
@@ -2857,11 +2859,23 @@ fn main() {{
         self.assertNotIn("conn_probe_lock", wait_fn)
         self.assertNotIn("dp_aux_lock", wait_fn)
         self.assertIn("return -EBUSY;", wait_fn)
+        self.assertIn("kms_dp_obs_snapshot(dev, NULL, &epoch_before);", wait_fn)
+        self.assertIn("if (epoch_after == epoch_before)", wait_fn)
+        first_unlock = wait_fn.index("mutex_unlock(&nv_rs_kms_lock);")
+        wait_pos = wait_fn.index("wait_event_timeout(")
+        self.assertLess(first_unlock, wait_pos)
+        self.assertIn("out_ops->wait_dp_obs_ready       = kms_awake_wait_dp_obs_ready;", source)
+        self.assertIn("dev->dp_manual_enabled = kms_gpu_dp_manual_is_latched(gpu_id);", source)
+        self.assertIn("kms_gpu_dp_manual_set_latched(dev->gpu_id);", source)
+        self.assertIn("kms_gpu_dp_manual_clear_latched(gpu_id, true);", source)
+        self.assertIn("kms_gpu_dp_manual_clear_latched(gpu_id, false);", source)
         drm_source = DRM_SOURCE.read_text()
         drm_commit = extract_function(drm_source, "static int nv_rs_drm_atomic_commit(")
         wait_call = drm_commit.index("nv_rs_atomic_wait_dp_obs_ready(nv_dev, state, nonblock);")
         helper_commit = drm_commit.index("drm_atomic_helper_commit(dev, state, nonblock);")
         self.assertLess(wait_call, helper_commit)
+        drm_flush = extract_function(drm_source, "static void nv_rs_crtc_atomic_flush_kms(")
+        self.assertIn("nv_kms.wait_dp_obs_ready(kms, commit.dpy_id,", drm_flush)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -3688,6 +3702,7 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
+    u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
     pthread_mutex_t conn_probe_lock;
@@ -3977,6 +3992,11 @@ int main(void) {{
             "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
             "static bool kms_dev_removing_locked(",
         ).removesuffix("static bool kms_dev_removing_locked(")
+        dp_manual_state = extract_block(
+            source,
+            "static u32 nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS];",
+            "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
+        ).removesuffix("static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -4000,6 +4020,7 @@ typedef int64_t s64;
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
 #define GFP_KERNEL 0
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
@@ -4104,6 +4125,7 @@ struct nv_rs_kms_device {{
     u32 refcount, gpu_id, h_client, num_heads;
     u64 dma_session_id;
     bool rm_open, rm_open_lendable, hw_channels_ready, is_placeholder, removing;
+    bool dp_manual_enabled;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
@@ -4127,6 +4149,7 @@ struct nv_rs_kms_device {{
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
+static mutex_t nv_rs_dp_sink_lock = PTHREAD_MUTEX_INITIALIZER;
 static spinlock_t nv_rs_kms_closing_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
@@ -4137,6 +4160,7 @@ static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
 #define NV_RS_KMS_MAX_GPUS 32U
 #define lockdep_assert_held(l) ((void)(l))
+{dp_manual_state}
 {removal_state}
 
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -4700,6 +4724,28 @@ int main(void) {{
         kms_close_device(dev20);
         kms_close_device(live30_b);
         kms_close_device(live30);
+
+        /* Manual-DP latch persists across KMS device close/reopen on the same GPU
+         * until GPU reset/resume/remove clears it. */
+        {{
+            struct nv_rs_kms_device *dp_dev1 = NULL, *dp_dev2 = NULL, *dp_dev3 = NULL;
+
+            assert(kms_open_device(40U, &dp_dev1) == 0 && dp_dev1 != NULL);
+            assert(!dp_dev1->dp_manual_enabled);
+            kms_gpu_dp_manual_set_latched(40U);
+            dp_dev1->dp_manual_enabled = true;
+            kms_close_device(dp_dev1);
+
+            assert(kms_open_device(40U, &dp_dev2) == 0 && dp_dev2 != NULL);
+            assert(dp_dev2->dp_manual_enabled);
+            kms_gpu_dp_manual_clear_latched(40U, true);
+            assert(!dp_dev2->dp_manual_enabled);
+            kms_close_device(dp_dev2);
+
+            assert(kms_open_device(40U, &dp_dev3) == 0 && dp_dev3 != NULL);
+            assert(!dp_dev3->dp_manual_enabled);
+            kms_close_device(dp_dev3);
+        }}
     }}
     return 0;
 }}
@@ -5921,11 +5967,19 @@ int main(void) {{
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc_locked("),
             extract_function(source, "static bool kms_dp_uhbr_blocks_manual_dsc("),
+            extract_function(source, "static bool kms_dp_sink_obs_pending_locked("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static int kms_validate_mode_locked("),
+            extract_function(source, "static int kms_validate_output_bpc_locked("),
+            extract_function(source, "static void kms_dp_obs_snapshot("),
+            extract_function(source, "static bool kms_dp_obs_pending_now("),
+            extract_function(source, "static bool kms_dp_mode_needs_manual_latch_precheck("),
+            extract_function(source, "static int kms_wait_dp_obs_ready(").replace(
+                "#ifdef __KERNEL__", "#if 1", 1
+            ),
         ]
         funcs_code = "\n\n".join(funcs)
         harness = f"""
@@ -5952,7 +6006,27 @@ static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }
 #define lockdep_assert_held(m) assert((m)->held)
 #define __ffs(x) ((u32)__builtin_ctz(x))
 static struct mutex nv_rs_dp_sink_lock;
+static struct mutex nv_rs_kms_lock;
 static bool dp14_dsc_on_uhbr;
+#define KMS_DP_OBS_WAIT_MS 500U
+static inline u32 msecs_to_jiffies(u32 ms) {{ return ms; }}
+static int nv_rs_dp_obs_wq;
+typedef void (*mock_wait_cb_t)(void);
+static mock_wait_cb_t mock_wait_cb = NULL;
+static u32 mock_wait_calls = 0U;
+#define wait_event_timeout(wq, cond, timeout) do {{ \\
+    (void)(wq); (void)(timeout); \\
+    mock_wait_calls++; \\
+    if (mock_wait_cb) mock_wait_cb(); \\
+    (void)(cond); \\
+}} while (0)
+#define DRM_FORMAT_XRGB8888 0x34325258U
+#define DRM_FORMAT_XRGB2101010 0x30335258U
+struct nv_rs_kms_device;
+static bool nvdisp_fourcc_is_10bpc(u32 fmt) {{ return fmt == DRM_FORMAT_XRGB2101010; }}
+static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) {{
+    (void)d; (void)dpy; (void)ct; return false;
+}}
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, HDMI=2, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
@@ -5981,12 +6055,15 @@ struct nv_rs_kms_device {{
     u32 dp_link_down_mask;
     u32 dp_dpy_mask;
     u32 dp_unclassified_mask;
+    u32 conn_probe_active;
+    int hotplug_dpy_mask;
     int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
+    u64 dp_sink_pub_epoch;
     struct mutex conn_probe_lock, dp_manual_latch_lock, dp_aux_lock[32];
 }};
 
@@ -6017,6 +6094,8 @@ static bool mock_uhbr_base_coding_aux_fail = false;
 static bool mock_dsc_plan_ok = true;
 static u32 mock_caps_calls = 0U;
 static u32 mock_aux_calls = 0U;
+static struct nv_rs_kms_device *mock_mid_val_dev = NULL;
+static bool mock_mid_val_publish_uhbr = false;
 
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
@@ -6067,6 +6146,17 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 size) {{
         rate = (sor_in < 4U && mock_sor_cap_rate[sor_in] != 0U)
             ? mock_sor_cap_rate[sor_in] : mock_cap_rate;
         mock_caps_calls++;
+        if (mock_mid_val_dev && sor_in == 3U) {{
+            struct nv_rs_kms_device *md = mock_mid_val_dev;
+            mock_mid_val_dev = NULL;
+            md->dp_sink[1].state = KMS_DP_SINK_LIVE;
+            md->dp_sink[1].bw = 0x1eU;
+            md->dp_sink[1].lanes = 4U;
+            md->dp_sink[1].uhbr_known = true;
+            md->dp_sink[1].uhbr_mask = mock_mid_val_publish_uhbr ? 0x1U : 0x0U;
+            md->dp_sink_pub_gen[1] = md->dp_sink_gen[1];
+            md->dp_sink_pub_epoch++;
+        }}
         memset(p, 0, size);
         memcpy(p + 0x08, &rate, 4);
         memcpy(p + 0x0c, &mock_dp_vers, 4);
@@ -6135,6 +6225,22 @@ static int validate_cached(struct nv_rs_kms_device *dev, u32 dpy, u32 ct, u32 so
     rc = kms_validate_mode_locked(dev, dpy, ct, sor, mode, &sink, bpc);
     assert(mock_aux_calls == before);
     return rc;
+}}
+
+static struct nv_rs_kms_device *mock_wait_dev = NULL;
+static bool mock_wait_publish_uhbr = false;
+static void mock_publish_port1_cb(void) {{
+    assert(!nv_rs_kms_lock.held);
+    assert(!nv_rs_dp_sink_lock.held);
+    if (!mock_wait_dev)
+        return;
+    mock_wait_dev->dp_sink[1].state = KMS_DP_SINK_LIVE;
+    mock_wait_dev->dp_sink[1].bw = 0x1eU;
+    mock_wait_dev->dp_sink[1].lanes = 4U;
+    mock_wait_dev->dp_sink[1].uhbr_known = true;
+    mock_wait_dev->dp_sink[1].uhbr_mask = mock_wait_publish_uhbr ? 0x1U : 0x0U;
+    mock_wait_dev->dp_sink_pub_gen[1] = mock_wait_dev->dp_sink_gen[1];
+    mock_wait_dev->dp_sink_pub_epoch++;
 }}
 
 int main(void) {{
@@ -6354,6 +6460,106 @@ int main(void) {{
     mock_dpcd_01[0] = 0x06U; /* RBR-only -> no candidate passes */
     seed_sink(&dev);
     assert(validate_cached(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U, &m_tight_hb, 0U) == -EINVAL);
+
+    /* 7. kms_wait_dp_obs_ready(): 10-to-8 bpc fallback consistency and pre-/post-wait
+     * revalidation when another DP output publishes UHBR (or non-UHBR). */
+    {{
+        struct nv_rs_kms_mode_timings m_1ghz = {{
+            .pixel_clock_khz = 1000000U, .hdisplay = 3840U, .htotal = 4000U, .vdisplay = 2160U, .vtotal = 2222U
+        }};
+        memset(&dev, 0, sizeof(dev));
+        dev.h_client = 0xc1d00001U;
+        dev.rm_disp_ready = true;
+        dev.has_physical_connectors = true;
+        dev.caps.core_channel_class = 0xc97dU;
+        dev.caps.max_sors = 4U;
+        dev.dp_uhbr_capable = true;
+        dev.dp_dpy_mask = 0x2002U; /* port 1 (0x2) + port 13 (0x2000) */
+        dp14_dsc_on_uhbr = true;
+        mock_dp_vers = 0x7U;
+        mock_uhbr_mask = 0x1U;
+        mock_cap_rate = 4U; /* HBR3 */
+        mock_dpcd_01[0] = 0x1eU;
+        mock_dpcd_01[1] = 0x84U;
+        mock_dpcd_2206 = 0x01U;
+        mock_dpcd_2215 = 0x00U;
+
+        /* 7a. 10-bit FB at 1 GHz on HBR3x4 without DSC downgrades to uncompressed 8 bpc
+         * (24 Gbps <= 25.92 Gbps): no manual latch needed, so nonblock returns 0 even with
+         * an observation pending on port 1. */
+        mock_dpcd_90 = 0x00U; /* no DSC -> 10 bpc fails, downgrades to 8 bpc SST */
+        seed_sink(&dev);
+        dev.dp_sink_gen[1] = 1U;
+        dev.dp_sink_pub_gen[1] = 0U;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true) == 0);
+
+        /* With DSC available, 10 bpc passes via DSC (needs manual latch), so nonblock returns -EBUSY. */
+        mock_dpcd_90 = 0x01U;
+        seed_sink(&dev);
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, true) == -EBUSY);
+
+        /* 7b. Mid-wait publication on port 1: non-UHBR allows 4K120 DSC; UHBR rejects 4K120
+         * before DRM disables the active head, while 10-bit 1 GHz still succeeds via 8-bpc SST fallback. */
+        mock_wait_dev = &dev;
+        mock_wait_cb = mock_publish_port1_cb;
+        mock_wait_publish_uhbr = false;
+        mock_wait_calls = 0U;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == 0);
+        assert(mock_wait_calls == 1U);
+
+        dev.dp_sink_gen[1] = 2U;
+        mock_wait_publish_uhbr = true;
+        mock_wait_calls = 0U;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == -EINVAL);
+        assert(mock_wait_calls == 1U);
+
+        /* Mid-wait UHBR publication on 10-bit 1 GHz (with DSC): initial check keeps 10 bpc
+         * and waits; post-wait revalidation downgrades to 8-bpc uncompressed SST and passes. */
+        memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+        dev.dp_sink_gen[1] = 3U;
+        dev.dp_sink_pub_gen[1] = 2U;
+        mock_wait_publish_uhbr = true;
+        mock_wait_calls = 0U;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false) == 0);
+        assert(mock_wait_calls == 1U);
+
+        /* 7c. Pre-wait publication (nothing pending on entry, port 1 already published UHBR):
+         * 4K120 DSC rejects (-EINVAL), while nominal SST (m_margin) and 10-bit 1 GHz (8-bpc SST
+         * fallback) still pass (0). */
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, false) == -EINVAL);
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_margin, DRM_FORMAT_XRGB8888, false) == 0);
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_1ghz, DRM_FORMAT_XRGB2101010, false) == 0);
+
+        /* 7d. Publication racing between kms_validate_output_bpc_locked() and the readiness
+         * check bumps dp_sink_pub_epoch, forcing revalidation rather than returning stale 0. */
+        memset(&dev.dp_sink[1], 0, sizeof(dev.dp_sink[1]));
+        dev.dp_sink_gen[1] = 4U;
+        dev.dp_sink_pub_gen[1] = 3U;
+        mock_mid_val_dev = &dev;
+        mock_mid_val_publish_uhbr = true;
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k120, DRM_FORMAT_XRGB8888, true) == -EINVAL);
+        assert(mock_mid_val_dev == NULL);
+
+        /* Usable RM-managed UHBR on port 13 also remains allowed when port 1 has UHBR. */
+        mock_dpcd_2206 = 0x03U;
+        mock_dpcd_2215 = 0x01U; /* UHBR10 */
+        seed_sink(&dev);
+        assert(kms_wait_dp_obs_ready(&dev, 0x2000U, NV_RS_KMS_CONN_DP, 0U,
+                                     &m_4k144, DRM_FORMAT_XRGB8888, false) == 0);
+
+        mock_wait_cb = NULL;
+        mock_wait_dev = NULL;
+        dp14_dsc_on_uhbr = false;
+    }}
     return 0;
 }}
 """

@@ -1164,6 +1164,7 @@ struct nv_rs_kms_device {
 	 * on a DP/eDP display means its observation is still unpublished. Protected
 	 * by nv_rs_dp_sink_lock. */
 	u32 dp_sink_pub_gen[32];
+	u64 dp_sink_pub_epoch;           /* bumped on every DP sink publication (nv_rs_dp_sink_lock) */
 	u32 conn_probe_active;           /* GET_CONNECT_STATE / HPD obs setups in flight (nv_rs_dp_sink_lock) */
 	u32 dp_unclassified_mask;        /* supported displayIds truncated by max_conns (nv_rs_dp_sink_lock) */
 	struct nv_rs_kms_gpu_caps caps;
@@ -1333,6 +1334,79 @@ static struct workqueue_struct *nv_rs_kms_wq;
  * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device gives its own back when
  * it is unplugged (nv_rs_drm_detach_kms). Under nv_rs_kms_lock.
  */
+static u32 nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS];
+static u32 nv_rs_dp_manual_latched_count;
+
+static bool kms_gpu_dp_manual_is_latched(u32 gpu_id)
+{
+	u32 i;
+	bool latched = false;
+
+	if (!gpu_id)
+		return false;
+	mutex_lock(&nv_rs_dp_sink_lock);
+	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
+		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
+			latched = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	return latched;
+}
+
+static void kms_gpu_dp_manual_set_latched(u32 gpu_id)
+{
+	u32 i;
+
+	if (!gpu_id)
+		return;
+	mutex_lock(&nv_rs_dp_sink_lock);
+	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
+		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
+			mutex_unlock(&nv_rs_dp_sink_lock);
+			return;
+		}
+	}
+	if (nv_rs_dp_manual_latched_count < NV_RS_KMS_MAX_GPUS) {
+		nv_rs_dp_manual_latched_gpus[nv_rs_dp_manual_latched_count++] = gpu_id;
+	} else {
+		memmove(&nv_rs_dp_manual_latched_gpus[0],
+			&nv_rs_dp_manual_latched_gpus[1],
+			(NV_RS_KMS_MAX_GPUS - 1U) * sizeof(nv_rs_dp_manual_latched_gpus[0]));
+		nv_rs_dp_manual_latched_gpus[NV_RS_KMS_MAX_GPUS - 1U] = gpu_id;
+	}
+	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
+static void kms_gpu_dp_manual_clear_latched(u32 gpu_id, bool clear_live)
+{
+	struct nv_rs_kms_device *dev;
+	u32 i;
+
+	if (!gpu_id)
+		return;
+	if (clear_live)
+		mutex_lock(&nv_rs_kms_lock);
+	mutex_lock(&nv_rs_dp_sink_lock);
+	for (i = 0; i < nv_rs_dp_manual_latched_count; i++) {
+		if (nv_rs_dp_manual_latched_gpus[i] == gpu_id) {
+			nv_rs_dp_manual_latched_gpus[i] =
+				nv_rs_dp_manual_latched_gpus[--nv_rs_dp_manual_latched_count];
+			break;
+		}
+	}
+	if (clear_live) {
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id == gpu_id)
+				WRITE_ONCE(dev->dp_manual_enabled, false);
+		}
+	}
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	if (clear_live)
+		mutex_unlock(&nv_rs_kms_lock);
+}
+
 static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];
 static u32 nv_rs_kms_removing_count;
 
@@ -2258,6 +2332,7 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 	/* a GPU registered again at this address takes opens again */
 	kms_set_gpu_removing(info->gpu_id, false);
 	if (info->gpu_id) {
+		kms_gpu_dp_manual_clear_latched(info->gpu_id, true);
 		mutex_lock(&nv_rs_kms_lock);
 		kms_bar1_quiesce_reset_locked(info->gpu_id);
 		mutex_unlock(&nv_rs_kms_lock);
@@ -2286,6 +2361,7 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	int rc;
 
 	kms_set_gpu_removing(gpu_id, true);
+	kms_gpu_dp_manual_clear_latched(gpu_id, false);
 	/* Revoke and drain all static and dynamic BAR1 mappings (including external
 	 * PRIME vidmem DMA-BUF revokers) BEFORE gpu_remove detaches GEM revokers and
 	 * frees KMS memory (#1525). Keep retrying until every importer has acquired
@@ -2324,6 +2400,7 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id)
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
+	kms_gpu_dp_manual_clear_latched(gpu_id, true);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
@@ -3581,6 +3658,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
+	dev->dp_manual_enabled = kms_gpu_dp_manual_is_latched(gpu_id);
 	dev->hotplug_irq_slot = -1;
 	INIT_LIST_HEAD(&dev->mem_list);
 	spin_lock_init(&dev->retained_mem_lock);
@@ -7550,6 +7628,7 @@ static bool kms_dp_sink_store_checked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 	dev->dp_sink[idx] = *slot;
 	dev->dp_sink_pub_gen[idx] = gen;
+	dev->dp_sink_pub_epoch++;
 	/* Clear dp_link_down_mask on disconnect ONLY when this observation is current. */
 	if (!slot->connected)
 		dev->dp_link_down_mask &= ~dpy_id;
@@ -8097,6 +8176,7 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
 	if (st == 0U) {
 		WRITE_ONCE(dev->dp_manual_enabled, true);
 #ifdef __KERNEL__
+		kms_gpu_dp_manual_set_latched(dev->gpu_id);
 		wake_up_all(&nv_rs_dp_obs_wq);
 #endif
 		return true;
@@ -10491,13 +10571,22 @@ static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *dev, u32 head)
 
 #define KMS_DP_OBS_WAIT_MS 500U
 
+static void kms_dp_obs_snapshot(struct nv_rs_kms_device *dev,
+				bool *out_pending, u64 *out_epoch)
+{
+	mutex_lock(&nv_rs_dp_sink_lock);
+	if (out_pending)
+		*out_pending = kms_dp_sink_obs_pending_locked(dev);
+	if (out_epoch)
+		*out_epoch = dev->dp_sink_pub_epoch;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
 static bool kms_dp_obs_pending_now(struct nv_rs_kms_device *dev)
 {
-	bool pending;
+	bool pending = false;
 
-	mutex_lock(&nv_rs_dp_sink_lock);
-	pending = kms_dp_sink_obs_pending_locked(dev);
-	mutex_unlock(&nv_rs_dp_sink_lock);
+	kms_dp_obs_snapshot(dev, &pending, NULL);
 	return pending;
 }
 
@@ -10597,19 +10686,24 @@ static bool kms_dp_commit_pending_obs_busy(struct nv_rs_kms_device *dev,
 }
 
 /* Bounded wait for pending DP sink observations before a DRM atomic commit
- * swaps state or disables active heads. Returns 0 when ready, or -EBUSY when
- * nonblock or the bounded wait expires with observations still pending. Never
- * holds commit_lock, conn_probe_lock, or AUX mutexes so in-flight hotplug and
- * probe refreshes can publish freely. */
+ * swaps state or disables active heads. Uses the commit's resolved output
+ * depth (including 10-to-8 bpc fallback) and revalidates mode feasibility
+ * before returning success so an observation that publishes UHBR (either
+ * before entry or during the wait) rejects a now-infeasible manual-DSC mode
+ * before DRM disables an active head. Returns 0 when feasible and ready,
+ * -EBUSY when nonblock or the bounded wait expires with observations still
+ * pending, or the validation error (e.g. -EINVAL) when infeasible. Never holds
+ * nv_rs_kms_lock across the wait, and never holds commit_lock, conn_probe_lock,
+ * or AUX mutexes so in-flight hotplug and probe refreshes can publish freely. */
 static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 				 u32 connector_type, u32 sor_index,
 				 const struct nv_rs_kms_mode_timings *mode,
 				 u32 fb_format, bool nonblock)
 {
-	bool is_10bpc;
+	bool is_10bpc = false;
 	u64 pclk_hz;
+	u32 attempt;
 
-	(void)sor_index;
 	if (!dev || !mode || READ_ONCE(dev->dp_manual_enabled) ||
 	    !READ_ONCE(dev->dp_uhbr_capable) || !dp14_dsc_on_uhbr)
 		return 0;
@@ -10618,25 +10712,48 @@ static int kms_wait_dp_obs_ready(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return 0;
 	if (mode->hdisplay == 0U || mode->vdisplay == 0U || mode->pixel_clock_khz == 0U)
 		return 0;
-	if (!kms_dp_obs_pending_now(dev))
-		return 0;
 	pclk_hz = (u64)mode->pixel_clock_khz * 1000ULL;
-	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format) &&
-		   !ca_use_rgb8(dev, dpy_id, connector_type);
-	if (!kms_dp_mode_needs_manual_latch_precheck(dev, dpy_id, connector_type,
-						     pclk_hz, is_10bpc))
-		return 0;
-	if (nonblock)
-		return -EBUSY;
+
+	for (attempt = 0U; attempt < 4U; attempt++) {
+		bool pending_after = false;
+		u64 epoch_before = 0ULL, epoch_after = 0ULL;
+		int vrc;
+
+		if (READ_ONCE(dev->dp_manual_enabled))
+			return 0;
+		kms_dp_obs_snapshot(dev, NULL, &epoch_before);
+		mutex_lock(&nv_rs_kms_lock);
+		vrc = kms_validate_output_bpc_locked(dev, dpy_id, connector_type,
+						     sor_index, mode, fb_format,
+						     &is_10bpc);
+		mutex_unlock(&nv_rs_kms_lock);
+		if (vrc != 0)
+			return vrc;
+		kms_dp_obs_snapshot(dev, &pending_after, &epoch_after);
+		if (!pending_after) {
+			if (epoch_after == epoch_before)
+				return 0;
+			continue;
+		}
+		if (!kms_dp_mode_needs_manual_latch_precheck(dev, dpy_id, connector_type,
+							     pclk_hz, is_10bpc)) {
+			kms_dp_obs_snapshot(dev, NULL, &epoch_after);
+			if (epoch_after == epoch_before)
+				return 0;
+			continue;
+		}
+		if (nonblock)
+			return -EBUSY;
 #ifdef __KERNEL__
-	wait_event_timeout(nv_rs_dp_obs_wq,
-			   !kms_dp_obs_pending_now(dev) ||
-			   READ_ONCE(dev->dp_manual_enabled),
-			   msecs_to_jiffies(KMS_DP_OBS_WAIT_MS));
+		wait_event_timeout(nv_rs_dp_obs_wq,
+				   !kms_dp_obs_pending_now(dev) ||
+				   READ_ONCE(dev->dp_manual_enabled),
+				   msecs_to_jiffies(KMS_DP_OBS_WAIT_MS));
 #endif
-	if (kms_dp_obs_pending_now(dev) && !READ_ONCE(dev->dp_manual_enabled))
-		return -EBUSY;
-	return 0;
+		if (kms_dp_obs_pending_now(dev) && !READ_ONCE(dev->dp_manual_enabled))
+			return -EBUSY;
+	}
+	return -EBUSY;
 }
 
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,

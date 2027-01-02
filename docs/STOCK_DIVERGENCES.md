@@ -3703,14 +3703,17 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
   read-only `dp14_dsc_on_uhbr=1` allows the latch on a UHBR-capable GPU when no live DP/eDP sink advertises UHBR (or
   has unknown/unread capabilities) and no connector probe, queued DP hotplug IRQ, or unpublished DP observation is
   pending. In the DRM atomic commit path, `nv_rs_drm_atomic_commit()` performs a fallible pre-swap wait
-  (`kms_wait_dp_obs_ready()`, outside `commit_lock`, `conn_probe_lock`, and AUX locks) before
-  `drm_atomic_helper_commit()` swaps state or disables active heads when an enabling DP modeset may need the first
-  manual-DP latch, returning `-EBUSY` on timeout or `nonblock` so active displays stay untouched. For direct
-  `kms_hw_commit_head()` callers or observations that begin after that wait, `kms_dp_commit_pending_obs_busy()`
-  (using the lowest reported link rate among eligible SORs) returns `-EBUSY` before
+  (`kms_wait_dp_obs_ready()`, outside `commit_lock`, `conn_probe_lock`, and AUX locks, and never holding
+  `nv_rs_kms_lock` across the wait) before `drm_atomic_helper_commit()` swaps state or disables active heads when an
+  enabling DP modeset may need the first manual-DP latch. It resolves the commit's output depth (including 10-to-8 bpc
+  fallback) and checks an observation publication epoch so validation and readiness never disagree when an observation
+  publishes concurrently; if a new hotplug/probe starts after the pre-swap wait and `commit_head` returns `-EBUSY`,
+  `atomic_flush` waits for that observation to publish and retries once. For direct `kms_hw_commit_head()` callers,
+  `kms_dp_commit_pending_obs_busy()` (using the lowest reported link rate among eligible SORs) returns `-EBUSY` before
   `kms_hw_quiesce_heads_for_enable()`, the latch rechecks under `dp_manual_latch_lock`, and a mode that fits nominal
-  uncompressed SST falls back to RM-managed SST when the latch refuses. Once latched, manual DP mode lasts until GPU
-  reset, so a DP 2.1 UHBR monitor hot-plugged afterward cannot use RM-managed UHBR until reset.
+  uncompressed SST falls back to RM-managed SST when the latch refuses. Once latched, manual DP mode persists per GPU
+  across KMS device close/reopen until GPU reset/resume/remove, so a DP 2.1 UHBR monitor hot-plugged afterward cannot
+  use RM-managed UHBR until reset.
 - **Why:** enables high-refresh DP 1.4a DSC displays (such as 3440x1440@240Hz) on Blackwell/Ada UHBR-capable GPUs
   when only DP 1.4a monitors are attached, without breaking UHBR on mixed setups by default.
 - **Stock's likely reason:** stock implements full manual DP 2.1 128b/132b stream programming in DPLib.

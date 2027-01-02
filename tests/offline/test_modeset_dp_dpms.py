@@ -276,6 +276,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     u32 dp_sink_pub_gen[32];
+    u64 dp_sink_pub_epoch;
     u32 conn_probe_active;
     u32 dp_unclassified_mask;
     struct work_struct hotplug_work;

@@ -6855,6 +6855,22 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
+			/* If a fresh DP hotplug/probe started after the pre-swap wait,
+			 * wait for it to publish and retry once so the modeset does not
+			 * drop after the 3-try fast path. */
+			if (commit_rc == -EBUSY && crtc_state &&
+			    drm_atomic_crtc_needs_modeset(crtc_state) &&
+			    nv_kms.wait_dp_obs_ready &&
+			    (commit.connector_type == NV_RS_KMS_CONN_DP ||
+			     commit.connector_type == NV_RS_KMS_CONN_EDP) &&
+			    nv_kms.wait_dp_obs_ready(kms, commit.dpy_id,
+						     commit.connector_type,
+						     commit.sor_index,
+						     &commit.mode,
+						     commit.fb_format,
+						     false) == 0) {
+				commit_rc = nv_kms.commit_head(kms, &commit);
+			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
 			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
 					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
